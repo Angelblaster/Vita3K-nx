@@ -417,7 +417,6 @@ jobs:
       - name: Python 3.12 준비
         if: steps.core-cache.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
           # 언어 카탈로그 생성기(tools/i18n/generate_lang_catalog.py)는 Python 3.12 문법을 쓰는데
           # 컨테이너의 Python 은 3.11 이다. 생성기에만 쓸 3.12 를 따로 받는다.
           if python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 12))'; then
