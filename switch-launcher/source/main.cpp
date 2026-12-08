@@ -402,7 +402,7 @@ static const Choice C_launcherRotation[] = { {"0 degrees","0"}, {"90 degrees","1
                                              {"180 degrees","2"}, {"270 degrees","3"} };
 static const Choice C_launcherLanguage[] = { {"System","system"}, {"English","en"},
   {"Français","fr"}, {"Deutsch","de"}, {"Español","es"}, {"Italiano","it"},
-  {"Português","pt"}, {"简体中文","zh-Hans"}, {"繁體中文","zh-Hant"} };
+  {"Português","pt"}, {"简体中文","zh-Hans"}, {"繁體中文","zh-Hant"}, {"한국어","ko"} };
 static const Choice C_gridColumns[] = { {"3","3"}, {"4","4"}, {"5","5"}, {"6","6"}, {"7","7"}, {"8","8"} };
 static const Choice C_gridRows[] = { {"1","1"}, {"2","2"}, {"3","3"} };
 static const Choice C_lsfgFlow[] = { {"Quarter","0.25"}, {"Half","0.5"}, {"Full","1"} };
@@ -949,6 +949,7 @@ struct TextEntry {
   float height;
   size_t bytes;
   Uint64 use;
+  float lift;   // how far above the line of its font the texture starts (text with a taller fallback font)
 };
 
 struct MetricKey {
@@ -1311,6 +1312,96 @@ static void drawRowHighlight(int x,int y,int width,int height){
   fillRect(x,y+height/5,3,height*3/5,COL_SEL);
 }
 
+// The font of the language (the console's standard font, or a Chinese one) has no Hangul. The console's Korean
+// font stands behind it, so that a Korean interface, and the Korean name of a game or of a file in any language,
+// are drawn: such text is cut into runs, each in the font that has its characters, on one baseline.
+struct FontFallback { TTF_Font *font=nullptr,*fallback=nullptr; };
+static FontFallback g_fontFallbacks[5];
+struct TextRun { TTF_Font *font; std::string text; };
+
+static TTF_Font *fallbackFontFor(TTF_Font *font){
+  for(const FontFallback &entry:g_fontFallbacks) if(entry.font==font) return entry.fallback;
+  return nullptr;
+}
+static bool fontHasGlyph(TTF_Font *font,Uint32 codepoint){
+#if SDL_TTF_VERSION_ATLEAST(2,0,18)
+  return TTF_GlyphIsProvided32(font,codepoint)!=0;
+#else
+  return codepoint<=0xffff&&TTF_GlyphIsProvided(font,(Uint16)codepoint)!=0;
+#endif
+}
+// False when the font draws the whole text itself, which is the case of all text without Hangul.
+static bool splitTextRuns(TTF_Font *font,const char *text,std::vector<TextRun> &runs){
+  TTF_Font *fallback=fallbackFontFor(font);
+  if(!fallback) return false;
+  const unsigned char *bytes=(const unsigned char *)text;
+  size_t size=0; bool ascii=true;
+  for(;bytes[size];size++) if(bytes[size]>=0x80) ascii=false;
+  if(ascii) return false;   // every font of the console has ASCII
+  runs.clear();
+  TTF_Font *current=nullptr; size_t start=0;
+  for(size_t i=0;i<size;){
+    const unsigned char lead=bytes[i];
+    size_t length=lead<0x80?1:(lead&0xe0)==0xc0?2:(lead&0xf0)==0xe0?3:(lead&0xf8)==0xf0?4:1;
+    if(i+length>size) length=1;
+    for(size_t j=1;j<length;j++) if((bytes[i+j]&0xc0)!=0x80){ length=1; break; }
+    Uint32 codepoint=lead;
+    if(length==2) codepoint=((Uint32)(lead&0x1f)<<6)|(bytes[i+1]&0x3f);
+    else if(length==3) codepoint=((Uint32)(lead&0x0f)<<12)|((Uint32)(bytes[i+1]&0x3f)<<6)|(bytes[i+2]&0x3f);
+    else if(length==4) codepoint=((Uint32)(lead&0x07)<<18)|((Uint32)(bytes[i+1]&0x3f)<<12)|
+                                 ((Uint32)(bytes[i+2]&0x3f)<<6)|(bytes[i+3]&0x3f);
+    TTF_Font *wanted=font;
+    // a space stays in the run it follows, so that a Korean sentence is one run
+    if(codepoint==' '&&current&&fontHasGlyph(current,codepoint)) wanted=current;
+    else if(!fontHasGlyph(font,codepoint)&&fontHasGlyph(fallback,codepoint)) wanted=fallback;
+    if(wanted!=current){
+      if(current) runs.push_back({current,std::string(text+start,i-start)});
+      current=wanted; start=i;
+    }
+    i+=length;
+  }
+  if(current) runs.push_back({current,std::string(text+start,size-start)});
+  return runs.size()>1||(runs.size()==1&&runs[0].font!=font);
+}
+static int textRunsWidth(const std::vector<TextRun> &runs){
+  int total=0;
+  for(const TextRun &run:runs){
+    int width=0,height=0;
+    if(TTF_SizeUTF8(run.font,run.text.c_str(),&width,&height)==0) total+=width;
+  }
+  return total;
+}
+// One surface for the runs, on the baseline of `font`. `lift` is how far above the line of `font` the surface
+// starts, which is not zero when the fallback font is the taller one.
+static SDL_Surface *renderTextRuns(TTF_Font *font,const std::vector<TextRun> &runs,SDL_Color color,int &lift){
+  const int baseline=TTF_FontAscent(font);
+  int above=baseline,below=TTF_FontHeight(font)-baseline,width=0;
+  std::vector<SDL_Surface*> surfaces; surfaces.reserve(runs.size());
+  for(const TextRun &run:runs){
+    SDL_Surface *surface=TTF_RenderUTF8_Blended(run.font,run.text.c_str(),color);
+    surfaces.push_back(surface);
+    if(!surface) continue;
+    const int ascent=TTF_FontAscent(run.font);
+    above=std::max(above,ascent); below=std::max(below,surface->h-ascent); width+=surface->w;
+  }
+  SDL_Surface *target=width>0?SDL_CreateRGBSurfaceWithFormat(0,width,above+below,32,SDL_PIXELFORMAT_ARGB8888):nullptr;
+  if(target){
+    SDL_FillRect(target,nullptr,0);
+    int x=0;
+    for(size_t index=0;index<runs.size();index++){
+      SDL_Surface *surface=surfaces[index];
+      if(!surface) continue;
+      SDL_Rect destination={x,above-TTF_FontAscent(runs[index].font),surface->w,surface->h};
+      SDL_SetSurfaceBlendMode(surface,SDL_BLENDMODE_NONE);   // a copy, with its alpha
+      SDL_BlitSurface(surface,nullptr,target,&destination);
+      x+=surface->w;
+    }
+  }
+  for(SDL_Surface *surface:surfaces) if(surface) SDL_FreeSurface(surface);
+  lift=above-baseline;
+  return target;
+}
+
 // Layout uses 720p coordinates; text textures retain the output resolution.
 static int fontMetric(int pixels){ return (int)std::ceil(pixels/(g_fontScale>0.f?g_fontScale:1.f)); }
 static int fontHeight(TTF_Font *font){ return font?fontMetric(TTF_FontHeight(font)):0; }
@@ -1321,32 +1412,37 @@ static void drawText(TTF_Font*f,int x,int y,const char*s,SDL_Color c){
   auto found=g_textCache.find(key);
   if(found!=g_textCache.end()){
     found->second.use=++g_textUseSerial;
-    SDL_FRect d={(float)x,(float)y,found->second.width,found->second.height};
+    SDL_FRect d={(float)x,(float)y-found->second.lift,found->second.width,found->second.height};
     SDL_RenderCopyF(g_ren,found->second.texture,nullptr,&d);
     return;
   }
-  SDL_Surface*sf=TTF_RenderUTF8_Blended(f,s,c); if(!sf) return;
+  std::vector<TextRun> runs; int liftPixels=0;
+  SDL_Surface*sf=splitTextRuns(f,s,runs)?renderTextRuns(f,runs,c,liftPixels):TTF_RenderUTF8_Blended(f,s,c); if(!sf) return;
   SDL_Texture*t=SDL_CreateTextureFromSurface(g_ren,sf);
   const size_t bytes=(size_t)sf->w*(size_t)sf->h*4;
   const float w=sf->w/(g_fontScale>0.f?g_fontScale:1.f),h=sf->h/(g_fontScale>0.f?g_fontScale:1.f);
+  const float lift=liftPixels/(g_fontScale>0.f?g_fontScale:1.f);
   SDL_FreeSurface(sf);
   if(!t) return;
   rememberTextMetric(f,s,(int)std::ceil(w));
   if(bytes<=textCacheBytes()){
     evictTextEntries(bytes);
-    TextEntry entry{t,w,h,bytes,++g_textUseSerial};
+    TextEntry entry{t,w,h,bytes,++g_textUseSerial,lift};
     auto inserted=g_textCache.emplace(std::move(key),entry);
     g_textCacheBytes+=bytes;
-    SDL_FRect d={(float)x,(float)y,w,h}; SDL_RenderCopyF(g_ren,inserted.first->second.texture,nullptr,&d);
+    SDL_FRect d={(float)x,(float)y-lift,w,h}; SDL_RenderCopyF(g_ren,inserted.first->second.texture,nullptr,&d);
   } else {
-    SDL_FRect d={(float)x,(float)y,w,h}; SDL_RenderCopyF(g_ren,t,nullptr,&d); SDL_DestroyTexture(t);
+    SDL_FRect d={(float)x,(float)y-lift,w,h}; SDL_RenderCopyF(g_ren,t,nullptr,&d); SDL_DestroyTexture(t);
   }
 }
 static int textW(TTF_Font*f,const char*s){
   if(!f||!s||!*s) return 0;
   MetricKey key{f,s}; auto found=g_metricCache.find(key);
   if(found!=g_metricCache.end()){ found->second.use=++g_textUseSerial; return found->second.width; }
-  int w=0,h=0; if(TTF_SizeUTF8(f,s,&w,&h)!=0) return 0;
+  int w=0,h=0;
+  std::vector<TextRun> runs;
+  if(splitTextRuns(f,s,runs)) w=textRunsWidth(runs);
+  else if(TTF_SizeUTF8(f,s,&w,&h)!=0) return 0;
   w=fontMetric(w); rememberTextMetric(f,s,w); return w;
 }
 
@@ -1539,14 +1635,24 @@ static bool openLauncherFontSet(PlSharedFontType type,TTF_Font *&small,TTF_Font 
   small=normal=large=caption=hint=nullptr;
   return false;
 }
+static void closeFallbackFonts(){
+  for(FontFallback &entry:g_fontFallbacks){
+    if(entry.fallback) TTF_CloseFont(entry.fallback);
+    entry={};
+  }
+}
 static bool loadUiFonts(){
   const PlSharedFontType requested=requestedUiFontType();
   if(g_requestedFontType==requested&&g_font_sm&&g_font&&g_font_big&&g_font_caption&&g_font_hint&&
      g_fontScale==g_uiScale) return true;
   TTF_Font *small=nullptr,*normal=nullptr,*large=nullptr,*caption=nullptr,*hint=nullptr;
   if(!openLauncherFontSet(requested,small,normal,large,caption,hint)) return false;
+  // The Korean font behind each of them. Without it the launcher still works, Hangul is just not drawn.
+  TTF_Font *koSmall=nullptr,*koNormal=nullptr,*koLarge=nullptr,*koCaption=nullptr,*koHint=nullptr;
+  openLauncherFontSet(PlSharedFontType_KO,koSmall,koNormal,koLarge,koCaption,koHint);
   clearTextCaches();
   destroyGlyphs();
+  closeFallbackFonts();
   if(g_font_sm) TTF_CloseFont(g_font_sm);
   if(g_font) TTF_CloseFont(g_font);
   if(g_font_big) TTF_CloseFont(g_font_big);
@@ -1554,6 +1660,8 @@ static bool loadUiFonts(){
   if(g_font_hint) TTF_CloseFont(g_font_hint);
   g_fontScale=g_uiScale;
   g_font_sm=small; g_font=normal; g_font_big=large; g_font_caption=caption; g_font_hint=hint;
+  g_fontFallbacks[0]={small,koSmall}; g_fontFallbacks[1]={normal,koNormal}; g_fontFallbacks[2]={large,koLarge};
+  g_fontFallbacks[3]={caption,koCaption}; g_fontFallbacks[4]={hint,koHint};
   g_requestedFontType=requested;
   makeGlyphs();
   return true;
@@ -8237,6 +8345,7 @@ static void cleanupLauncher() {
   if (g_font_caption) TTF_CloseFont(g_font_caption);
   if (g_font_hint) TTF_CloseFont(g_font_hint);
   g_font=g_font_sm=g_font_big=g_font_caption=g_font_hint=nullptr;
+  closeFallbackFonts();
   if (g_plReady) plExit();
   g_plReady=false;
 

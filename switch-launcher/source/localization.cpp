@@ -1,4 +1,5 @@
 #include "localization.h"
+#include "localization_ko.h"
 
 #include <switch.h>
 
@@ -11,10 +12,10 @@ namespace LauncherLocalization
 {
 namespace
 {
-constexpr std::array<Language, 9> LANGUAGE_LIST = {{
+constexpr std::array<Language, 10> LANGUAGE_LIST = {{
     {"system", "System"}, {"en", "English"}, {"fr", "Français"}, {"de", "Deutsch"},
     {"es", "Español"}, {"it", "Italiano"}, {"pt", "Português"},
-    {"zh-Hans", "简体中文"}, {"zh-Hant", "繁體中文"},
+    {"zh-Hans", "简体中文"}, {"zh-Hant", "繁體中文"}, {"ko", "한국어"},
 }};
 
 struct Entry
@@ -639,6 +640,7 @@ std::string ResolveSystemLanguage()
         {SetLanguage_PT, "pt"}, {SetLanguage_PTBR, "pt"},
         {SetLanguage_ZHCN, "zh-Hans"}, {SetLanguage_ZHHANS, "zh-Hans"},
         {SetLanguage_ZHTW, "zh-Hant"}, {SetLanguage_ZHHANT, "zh-Hant"},
+        {SetLanguage_KO, "ko"},
     };
     for (const auto& candidate : candidates)
     {
@@ -662,6 +664,17 @@ void SetLanguage(std::string preference)
   s_preference = std::move(preference);
   s_code = s_preference == "system" ? ResolveSystemLanguage() : s_preference;
   s_translations.clear();
+  if (s_code == "ko")
+  {
+    // Korean has a table of its own (localization_ko.cpp), which also covers the text ENTRIES lacks.
+    for (std::size_t index = 0; index < KOREAN_ENTRY_COUNT; ++index)
+    {
+      const KoreanEntry& entry = KOREAN_ENTRIES[index];
+      if (entry.text && *entry.text)
+        s_translations.emplace(entry.source, entry.text);
+    }
+    return;
+  }
   int column = 0;
   if (s_code == "fr") column = 1;
   else if (s_code == "de") column = 2;
