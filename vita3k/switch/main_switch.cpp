@@ -2362,6 +2362,7 @@ int main(int argc, char *argv[]) {
     }
 
     lang::set_ui_locale(ui_language);
+    set_switch_installer_language(ui_language);
     {
         // A page of the overlay font atlas holds 256 neighbouring code points and takes a megabyte for each
         // font size. The syllables of a Korean text are spread over forty of them, more than the upload buffer

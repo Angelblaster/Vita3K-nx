@@ -18,6 +18,7 @@
 #include <util/fs_remove.h>
 
 #include "switch_installer.h"
+#include "switch_installer_text.h"
 #include "seven_zip.h"
 
 #include <archive.h>            // install_archive (.vpk / .zip / .vci)
@@ -141,6 +142,10 @@ bool aes_selftest() {
 constexpr int kScreenW = 1280;
 constexpr int kScreenH = 720;
 const char *const kTitle = "Vita3K - Installer";
+
+// Sizes of the outline fonts of a translated screen, which stand in for scale 3 and scale 2 of the 8x8 font
+constexpr int kOutlineTitleSize = 36;
+constexpr int kOutlineTextSize = 26;
 
 // Colours are 0xRRGGBBAA (matches how the framebuffer bytes are laid out for
 // PIXEL_FORMAT_RGBA_8888 after framebufferMakeLinear).
@@ -422,11 +427,16 @@ public:
         if (win && R_SUCCEEDED(framebufferCreate(&m_fb, win, kScreenW, kScreenH, PIXEL_FORMAT_RGBA_8888, 2))) {
             framebufferMakeLinear(&m_fb);
             m_ok = true;
+            load_outline_fonts();
             render(); // paint an initial frame immediately
         }
     }
 
     ~GfxUI() override {
+        if (m_outline_fonts) {
+            installer_text::clear_fonts();
+            plExit();
+        }
         if (m_ok)
             framebufferClose(&m_fb);
     }
@@ -503,6 +513,23 @@ public:
     }
 
 private:
+    // A translated screen is drawn with the shared fonts of the console: the 8x8 font below only has ASCII.
+    // When they cannot be had, the screen stays as it is, in English.
+    void load_outline_fonts() {
+        if (!installer_text::translated() || R_FAILED(plInitialize(PlServiceType_User)))
+            return;
+        PlFontData standard{}, korean{};
+        if (R_SUCCEEDED(plGetSharedFontByType(&standard, PlSharedFontType_Standard))
+            && R_SUCCEEDED(plGetSharedFontByType(&korean, PlSharedFontType_KO))) {
+            m_outline_fonts = installer_text::set_fonts(static_cast<const uint8_t *>(standard.address), standard.size,
+                static_cast<const uint8_t *>(korean.address), korean.size);
+        }
+        if (!m_outline_fonts) {
+            LOG_WARN("Installer: the shared fonts are unavailable, the screen stays in English.");
+            plExit();
+        }
+    }
+
     void render_confirm(const std::string &prompt, const char *yes_label, const char *no_label) {
         if (!m_ok)
             return;
@@ -511,10 +538,18 @@ private:
         if (!px)
             return;
         clear(px, stride, kColBg);
-        drawTextCentered(px, stride, 96, kTitle, kColHeader, 3);
-        drawTextBlockCentered(px, stride, 318, prompt, kColSub, 2, 4);
-        drawTextCentered(px, stride, 430, (std::string("A  =  ") + yes_label).c_str(), kColFill, 2);
-        drawTextCentered(px, stride, 486, (std::string("B  =  ") + no_label).c_str(), kColSub, 2);
+        if (m_outline_fonts) {
+            const installer_text::Frame frame{ px, stride, kScreenW, kScreenH };
+            installer_text::draw_text_centered(frame, 90, installer_text::localize(kTitle), kColHeader, kOutlineTitleSize);
+            installer_text::draw_block_centered(frame, 310, installer_text::localize(prompt), kColSub, kOutlineTextSize, 4);
+            installer_text::draw_text_centered(frame, 426, "A  =  " + installer_text::localize(yes_label), kColFill, kOutlineTextSize);
+            installer_text::draw_text_centered(frame, 482, "B  =  " + installer_text::localize(no_label), kColSub, kOutlineTextSize);
+        } else {
+            drawTextCentered(px, stride, 96, kTitle, kColHeader, 3);
+            drawTextBlockCentered(px, stride, 318, prompt, kColSub, 2, 4);
+            drawTextCentered(px, stride, 430, (std::string("A  =  ") + yes_label).c_str(), kColFill, 2);
+            drawTextCentered(px, stride, 486, (std::string("B  =  ") + no_label).c_str(), kColSub, 2);
+        }
         framebufferEnd(&m_fb);
     }
 
@@ -528,12 +563,19 @@ private:
 
         clear(px, stride, kColBg);
 
-        // Header near the top (scale 3).
-        drawTextCentered(px, stride, 96, kTitle, kColHeader, 3);
+        const installer_text::Frame frame{ px, stride, kScreenW, kScreenH };
+        if (m_outline_fonts) {
+            // The same two texts, translated and in the fonts of the console
+            installer_text::draw_text_centered(frame, 90, installer_text::localize(kTitle), kColHeader, kOutlineTitleSize);
+            installer_text::draw_block_centered(frame, 322, installer_text::localize(m_sub), kColSub, kOutlineTextSize, 3);
+        } else {
+            // Header near the top (scale 3).
+            drawTextCentered(px, stride, 96, kTitle, kColHeader, 3);
 
-        // Current step / file (scale 2), above the bar. Wrapped: step labels carry
-        // the file name, which is far wider than the screen.
-        drawTextBlockCentered(px, stride, 330, m_sub, kColSub, 2, 3);
+            // Current step / file (scale 2), above the bar. Wrapped: step labels carry
+            // the file name, which is far wider than the screen.
+            drawTextBlockCentered(px, stride, 330, m_sub, kColSub, 2, 3);
+        }
 
         // Centered rounded progress bar (~66% of the screen width).
         const int barW = (kScreenW * 66) / 100;
@@ -549,13 +591,17 @@ private:
 
         char buf[8];
         std::snprintf(buf, sizeof(buf), "%d%%", p);
-        drawTextCentered(px, stride, barY + barH + 24, buf, kColPct, 2);
+        if (m_outline_fonts)
+            installer_text::draw_text_centered(frame, barY + barH + 20, buf, kColPct, kOutlineTextSize);
+        else
+            drawTextCentered(px, stride, barY + barH + 24, buf, kColPct, 2);
 
         framebufferEnd(&m_fb);
     }
 
     Framebuffer m_fb{};
     bool m_ok = false;
+    bool m_outline_fonts = false;
     std::string m_sub;
     int m_pct = 0;
     int m_last_pct = -1;
@@ -1711,6 +1757,10 @@ void run_install(EmuEnvState &emuenv, InstallerUI &ui, const fs::path &target = 
 }
 
 } // namespace
+
+void set_switch_installer_language(const std::string &language) {
+    installer_text::set_language(language);
+}
 
 void run_switch_installer(EmuEnvState &emuenv) {
     // Faster install: enable CPU boost (overclock) for the whole install. FastLoad

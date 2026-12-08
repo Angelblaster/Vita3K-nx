@@ -17,7 +17,13 @@
 
 #pragma once
 
+#include <string>
+
 struct EmuEnvState;
+
+// The language of the launcher (its --ui-language argument). The installer screen is drawn in it when it has
+// a translation, which is the case of Korean ("ko"); the log stays in English.
+void set_switch_installer_language(const std::string &language);
 
 // On-device installer for the Switch build. Scans "sdmc:/switch/vita3k/install/"
 // and installs any firmware (.pup), licenses (work.bin / .rif), packages (.pkg)
