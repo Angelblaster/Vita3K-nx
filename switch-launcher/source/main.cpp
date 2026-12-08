@@ -11,6 +11,7 @@
 #include <SDL2/SDL_image.h>
 #include <curl/curl.h>
 
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
@@ -1489,7 +1490,6 @@ static void downloadCompatibilityDatabase();
 static void rmrf(const std::string &path);
 static bool ensureDirectory(const char *path);
 static const char *tr(const char *text){return LauncherLocalization::Translate(text?text:"").data();}
-static std::string uiText(const char *text);
 static void toast(const char *msg);
 static void toastStatic(const char *msg);
 static void modalMessage(const char *title, const std::vector<std::string> &lines);
@@ -1497,6 +1497,8 @@ static void modalMessageStatic(const char *title,std::initializer_list<const cha
 static bool confirmBox(const char *title, const std::vector<std::string> &lines);
 static bool confirmBoxStatic(const char *title,std::initializer_list<const char*> lines);
 static std::string uiText(const char *text);
+static std::string uiText(const std::string &text);
+static std::string uiFormat(const char *format,...) __attribute__((format(printf,1,2)));
 // The caller owns the page and row for the duration of the dropdown.
 struct DropdownAnchor {
   SDL_Rect row{};
@@ -1690,7 +1692,7 @@ static void buttonHintSize(const char *button,int &width,int &height){
     SDL_QueryTexture(glyph,nullptr,nullptr,&width,&height);
     width/=GLYPH_SS; height/=GLYPH_SS;
   } else if(button&&button[0]) {
-    width=textW(g_font_hint,button)+14;
+    width=textW(g_font_hint,tr(button))+14;
     height=fontHeight(g_font_hint)+6;
   }
 }
@@ -1703,7 +1705,7 @@ static void drawButtonGlyph(int x,int cy,const char *button){
     SDL_RenderCopy(g_ren,glyph,nullptr,&destination);
   } else if(button&&button[0]) {
     roundedPanel(x,cy-height/2,width,height,COL_CARD,COL_DIM,height/2);
-    drawTextC(g_font_hint,x+width/2,cy-fontHeight(g_font_hint)/2,button,COL_TXT);
+    drawTextC(g_font_hint,x+width/2,cy-fontHeight(g_font_hint)/2,tr(button),COL_TXT);
   }
 }
 
@@ -2801,7 +2803,7 @@ static bool promptTextAdvanced(const char *header, const char *initial, char *ou
   if (R_FAILED(swkbdCreate(&kbd, 0))) return false;
   if(password) swkbdConfigMakePresetPassword(&kbd);
   else swkbdConfigMakePresetDefault(&kbd);
-  if (header) swkbdConfigSetHeaderText(&kbd, header);
+  if (header) swkbdConfigSetHeaderText(&kbd, tr(header));
   if (initial && *initial) swkbdConfigSetInitialText(&kbd, initial);
   swkbdConfigSetStringLenMax(&kbd, (u32)(outSize - 1));
   Result rc = swkbdShow(&kbd, out, outSize);
@@ -2903,7 +2905,7 @@ static void optValue(const Opt &o, char *out, int n) {
       snprintf(out,n,"%d / %zu",count,bindings.size());
     } else if(!strcmp(o.key,"Wrapper/SteamGridDBKey"))
       snprintf(out,n,"%s",LauncherLocalization::Translate(v&&*v?"Configured":"Not configured").data());
-    else snprintf(out,n,"%s", (v&&*v)?v:"(none)");
+    else snprintf(out,n,"%s", (v&&*v)?v:tr("(none)"));
   }
   else if (o.type==OT_MULTI){
     const int count=(int)splitCsv(iniGet(o.key,o.def?o.def:"")).size();
@@ -4069,7 +4071,7 @@ static bool runCancellableStorageTask(const char *title,const std::string &detai
          (touch==TOUCH_TAP&&y>=SH-80))cancel.store(true,std::memory_order_release);}
     clearUiBackground();drawLocalizedHeader(title,nullptr);
     drawTextC(g_font,SW/2,SH/2-18,fittedText(g_font,detail,SW-140).c_str(),COL_TXT);
-    if(cancel.load(std::memory_order_acquire))drawTextC(g_font_sm,SW/2,SH/2+30,"Cancelling...",COL_DIM);
+    if(cancel.load(std::memory_order_acquire))drawTextC(g_font_sm,SW/2,SH/2+30,tr("Cancelling..."),COL_DIM);
     else {FootItem footer[]={{"B","Cancel"}};drawFooterHints(footer,1,SH-26);}
     drawFadeIn();presentUi();waitForNextFrame();
   }
@@ -4079,8 +4081,8 @@ static bool runCancellableStorageTask(const char *title,const std::string &detai
 
 static bool mountSmbWithUi(const Vita3KLauncher::Storage::SmbShare &share,
                            bool reconnect,std::string &error){
-  const std::string detail=(reconnect?"Reconnecting to ":"Connecting to ")+
-    (share.name.empty()?share.server:share.name);
+  const std::string detail=uiFormat(reconnect?"Reconnecting to %s":"Connecting to %s",
+    (share.name.empty()?share.server:share.name).c_str());
   return runCancellableStorageTask(reconnect?"Reconnect SMB share":"Connect SMB share",detail,
     [&](const std::atomic_bool &cancel,std::string &failure){
       return reconnect?Vita3KLauncher::Storage::ReconnectSmb(share.id,&failure,&cancel):
@@ -4136,13 +4138,13 @@ static std::vector<Vita3KLauncher::Storage::Location> importLocations(std::strin
   warning.clear();
 #ifndef __SWITCH2__
   if(!g_usbReady.load(std::memory_order_acquire)){
-    if(!g_storageWorkerComplete.load(std::memory_order_acquire))warning="USB storage is still being initialized";
-    else if(!g_usbError.empty())warning=g_usbError;
+    if(!g_storageWorkerComplete.load(std::memory_order_acquire))warning=uiText("USB storage is still being initialized");
+    else if(!g_usbError.empty())warning=uiText(g_usbError);
   }
 #endif
   if(!smbWarning.empty()){
     if(!warning.empty())warning+="  ";
-    warning+=smbWarning;
+    warning+=uiText(smbWarning);
   }
   return locations;
 }
@@ -4191,10 +4193,10 @@ static bool chooseImportLocation(Vita3KLauncher::Storage::Location &selected){
     for(int row=0;row<visible&&top+row<(int)locations.size();++row){
       int index=top+row,y=listY+row*rowH,current=index==sel;
       if(current){drawRowHighlight(colX,y,colW,rowH-2);}
-      std::string label=fittedText(g_font,locations[index].label,colW-64);
+      std::string label=fittedText(g_font,uiText(locations[index].label),colW-64);
       drawText(g_font,labelX,y+(rowH-fontHeight(g_font))/2,label.c_str(),current?COL_VAL:COL_TXT);
     }
-    if(locations.empty())drawTextC(g_font,SW/2,SH/2,"No storage locations are available",COL_DIM);
+    if(locations.empty())drawTextC(g_font,SW/2,SH/2,tr("No storage locations are available"),COL_DIM);
     if(!warning.empty()){
       std::string shown=fittedText(g_font_sm,warning,SW-80);
       drawTextC(g_font_sm,SW/2,SH-76,shown.c_str(),(SDL_Color){240,160,95,255});
@@ -4506,7 +4508,7 @@ static bool browseStorageFile(ImportKind kind,ImportSelection &selection){
   std::vector<BrowseEntry> entries;
   std::string listError;
   if(!browseList(dir,root,kind,entries,&listError)){
-    modalMessage("Storage unavailable",{listError,location.label});return false;
+    modalMessage("Storage unavailable",{uiText(listError),uiText(location.label)});return false;
   }
   int sel=0, top=0;
 
@@ -4523,7 +4525,7 @@ static bool browseStorageFile(ImportKind kind,ImportSelection &selection){
   auto enterDir=[&](const std::string &next)->bool{
     std::vector<BrowseEntry> updated;std::string failure;
     if(!pathWithinBrowseRoot(next,root)||!browseList(next,root,kind,updated,&failure)){
-      modalMessage("Could not open folder",{failure.empty()?uiText("The selected folder is outside this storage root."):failure});
+      modalMessage("Could not open folder",{failure.empty()?uiText("The selected folder is outside this storage root."):uiText(failure)});
       beginScreenFx();return false;
     }
     dir=next;entries.swap(updated);sel=0;top=0;g_hy=-1;return true;
@@ -4603,12 +4605,12 @@ static bool browseStorageFile(ImportKind kind,ImportSelection &selection){
       int i=top+r, y=listY0+r*rowH+(rowH-fh)/2, ys=listY0+r*rowH+(rowH-fhs)/2; bool cur=(i==sel);
       BrowseEntry &en=entries[i];
       SDL_Color nc = cur?COL_VAL:(en.isDir?COL_HI:COL_TXT);            // folders drawn in the accent colour
-      if(en.isUp){ drawText(g_font,labelX,y,".. (up one level)",nc); continue; }
+      if(en.isUp){ drawText(g_font,labelX,y,tr(".. (up one level)"),nc); continue; }
       if(en.isDir){
         std::string nm = en.name + "/";
         if(cur) drawScrollTextL(g_font,labelX,y,valX-labelX-96,nm.c_str(),nc);
         else    drawEllipsisL  (g_font,labelX,y,valX-labelX-96,nm.c_str(),nc);
-        drawTextR(g_font_sm,valX,ys,"folder",cur?COL_VAL:COL_DIM);
+        drawTextR(g_font_sm,valX,ys,tr("folder"),cur?COL_VAL:COL_DIM);
       } else {
         if(cur) drawScrollTextL(g_font,labelX,y,valX-labelX-150,en.name.c_str(),nc);
         else    drawEllipsisL  (g_font,labelX,y,valX-labelX-150,en.name.c_str(),nc);
@@ -4617,7 +4619,7 @@ static bool browseStorageFile(ImportKind kind,ImportSelection &selection){
       }
     }
     if(n==0) drawTextC(g_font,SW/2,listY0+rowH,
-      kind==ImportKind::FirmwarePup?"No folders or .pup files here":"No Vita .pkg, .vpk, .zip, .7z, .vci or license files here",COL_DIM);
+      tr(kind==ImportKind::FirmwarePup?"No folders or .pup files here":"No Vita .pkg, .vpk, .zip, .7z, .vci or license files here"),COL_DIM);
     if(n>vis){                                    // slim scrollbar (matches settings)
       int trH=vis*rowH, trX=colX+colW+16, trY=listY0-2;
       fillRect(trX,trY,4,trH,(SDL_Color){40,44,54,255});
@@ -4724,10 +4726,10 @@ static bool stagePackageOrLicense(const ImportSelection &selected){
   std::vector<std::string> destinations;std::string error;
   if(installInPlace){
     if(!validateImportFile(selected.path,selected.type,selected.size,error)){
-      modalMessage("Import failed",{error});beginScreenFx();return false;
+      modalMessage("Import failed",{uiText(error)});beginScreenFx();return false;
     }
   } else if(!stageImportFiles(files,destinations,error)){
-    modalMessage(error=="Import cancelled."?"Import cancelled":"Import failed",{error});beginScreenFx();return false;
+    modalMessage(error=="Import cancelled."?"Import cancelled":"Import failed",{uiText(error)});beginScreenFx();return false;
   }
   if(selected.type==ImportFileType::Package||selected.type==ImportFileType::Archive){
     const std::string packagePath=installInPlace?selected.path:browseChild(INSTALL_DIR,selected.name);
@@ -4756,7 +4758,7 @@ static bool stageFirmwarePup(const ImportSelection &selected){
   std::vector<ImportStageFile> files={{selected.path,FIRMWARE_PUP_NAMES[role],selected.size,ImportFileType::Firmware}};
   std::vector<std::string> destinations;std::string error;
   if(!stageImportFiles(files,destinations,error)){
-    modalMessage(error=="Import cancelled."?"Import cancelled":"Firmware import failed",{error});beginScreenFx();return false;
+    modalMessage(error=="Import cancelled."?"Import cancelled":"Firmware import failed",{uiText(error)});beginScreenFx();return false;
   }
   if(remove(INSTALL_TARGET)!=0&&errno!=ENOENT){
     modalMessageStatic("Firmware staged",{"The PUP was copied safely, but a stale installer request could not be removed."});return false;
@@ -4768,7 +4770,7 @@ static bool stageFirmwarePup(const ImportSelection &selected){
       g_pendingInstall=true;return true;
     }
   } else {
-    std::vector<std::string> lines={"Imported as "+std::string(FIRMWARE_PUP_NAMES[role])+".","","Still needed:"};
+    std::vector<std::string> lines={uiFormat("Imported as %s.",FIRMWARE_PUP_NAMES[role]),"",uiText("Still needed:")};
     for(const std::string &name:missing)lines.push_back("   "+name);
     modalMessage("Firmware PUP imported",lines);
   }
@@ -5057,7 +5059,7 @@ static bool transferFrame(TransferState &state){
   snprintf(status,sizeof(status),"%d%%  -  %.1f / %.1f MiB",
            total?(int)(progress*100/total):0,done/1048576.0,total/1048576.0);
   drawTextC(g_font,SW/2,y+66,status,COL_TXT);
-  if(state.cancelled.load())drawTextC(g_font_sm,SW/2,SH-48,"Cancelling...",COL_VAL);
+  if(state.cancelled.load())drawTextC(g_font_sm,SW/2,SH-48,tr("Cancelling..."),COL_VAL);
   else {FootItem footer[]={{"B","Cancel"}};drawFooterHints(footer,1,SH-26);}
   presentUi();return !state.cancelled.load();
 }
@@ -5178,7 +5180,7 @@ static bool executePaste(const std::string &folder){
     if(preserved)rename(backup.c_str(),destination.c_str());
   }
 
-  TransferState state;setTransferDetail(state,"Preparing transfer...");
+  TransferState state;setTransferDetail(state,uiText("Preparing transfer..."));
   bool ok=false;std::atomic<bool> complete{false};
   appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
   std::thread worker([&](){
@@ -5198,7 +5200,7 @@ static bool executePaste(const std::string &folder){
   }
   if(ok){if(g_fileClipboard.move)g_fileClipboard={};toastStatic("Transfer complete");}
   else if(state.cancelled.load()){toastStatic("Transfer cancelled");}
-  else {const std::string error=transferError(state);modalMessage("Transfer failed",{error.empty()?uiText("The file transfer could not be completed."):error});}
+  else {const std::string error=transferError(state);modalMessage("Transfer failed",{error.empty()?uiText("The file transfer could not be completed."):uiText(error)});}
   return ok;
 }
 
@@ -5319,10 +5321,10 @@ static bool editSmbShare(Vita3KLauncher::Storage::SmbShare &share,bool creating)
     const int inset=g_launcherPortrait?portraitRowInset():2;
     drawRowHighlight(columnX,start+sel*rowHeight+inset,columnWidth,rowHeight-inset*2);
     const char *labels[rowCount]={"Display name","Server","Shared folder","Start folder","Username","Password","Domain","Connect at startup","Save share"};
-    std::string masked=edited.password.empty()?"Not set":std::string(std::min<size_t>(edited.password.size(),12),'*');
-    const char *values[rowCount]={edited.name.c_str(),edited.server.c_str(),edited.share.c_str(),edited.path.empty()?"Root":edited.path.c_str(),
-      edited.user.empty()?"Guest":edited.user.c_str(),masked.c_str(),edited.domain.empty()?"Default":edited.domain.c_str(),"",">"};
-    for(int row=0;row<rowCount;row++)drawSettingsRowText(labels[row],values[row],start+row*rowHeight,columnWidth,labelX,valueX,row==sel,
+    std::string masked=edited.password.empty()?uiText("Not set"):std::string(std::min<size_t>(edited.password.size(),12),'*');
+    const char *values[rowCount]={edited.name.c_str(),edited.server.c_str(),edited.share.c_str(),edited.path.empty()?tr("Root"):edited.path.c_str(),
+      edited.user.empty()?tr("Guest"):edited.user.c_str(),masked.c_str(),edited.domain.empty()?tr("Default"):edited.domain.c_str(),"",">"};
+    for(int row=0;row<rowCount;row++)drawSettingsRowText(tr(labels[row]),values[row],start+row*rowHeight,columnWidth,labelX,valueX,row==sel,
       row==sel?COL_VAL:COL_TXT,row==sel?COL_VAL:COL_DIM,false,rowHeight,row==7?rowSwitch(edited.auto_mount):RowSwitch::None);
     FootItem footer[]={{"A","Edit"},{"X","Help"},{"B","Back"}};
     drawFooterHints(footer,3,SH-26);drawFadeIn();presentUi();waitForNextFrame();
@@ -5342,20 +5344,20 @@ static void networkSharesScreen(){
       if(!beginUiFrame())return;
       const auto drawPage = [&] {
         clearUiBackground();
-        const std::string summary=std::to_string(shares.size())+(shares.size()==1?" saved share":" saved shares");
+        const std::string summary=uiFormat(shares.size()==1?"%d saved share":"%d saved shares",(int)shares.size());
         drawLocalizedHeader("SMB network shares",summary.c_str());
         for(int row=0;row<visible&&top+row<count;row++){
           const int index=top+row,slot=listY+row*rowHeight;const bool current=index==sel;
           if(current){drawRowHighlight(54,slot+2,SW-108,rowHeight-4);}
-          if(index==0)drawText(g_font,80,slot+(rowHeight-fontHeight(g_font))/2,"[ Add SMB share ]",current?COL_VAL:COL_HI);
+          if(index==0)drawText(g_font,80,slot+(rowHeight-fontHeight(g_font))/2,tr("[ Add SMB share ]"),current?COL_VAL:COL_HI);
           else {
             const auto &share=shares[index-1];const SmbConnectionState state=GetSmbConnectionState(share.id);
             const bool mounted=state==SmbConnectionState::Connected;
             const std::string address="smb://"+share.server+"/"+share.share+(share.path.empty()?std::string{}:"/"+share.path);
             drawText(g_font,80,slot+4,fittedText(g_font,share.name,SW/2).c_str(),current?COL_VAL:COL_TXT);
-            const char *status=mounted?"Connected":state==SmbConnectionState::Connecting?"Connecting":
+            const char *status=tr(mounted?"Connected":state==SmbConnectionState::Connecting?"Connecting":
               state==SmbConnectionState::Reconnecting?"Reconnecting":state==SmbConnectionState::Failed?"Connection failed":
-              (share.auto_mount?"Disconnected - auto":"Disconnected");
+              (share.auto_mount?"Disconnected - auto":"Disconnected"));
             drawTextR(g_font_sm,SW-80,slot+8,status,mounted?(SDL_Color){120,220,120,255}:COL_DIM);
             drawText(g_font_sm,80,slot+34,fittedText(g_font_sm,address,SW-160).c_str(),COL_DIM);
           }
@@ -5384,7 +5386,7 @@ static void networkSharesScreen(){
             SmbShare share;
             if(editSmbShare(share,true)){
               shares.push_back(share);saveSmbShares(shares);
-              if(g_networkReady){std::string error;if(!mountSmbWithUi(share,false,error))modalMessage("SMB connection failed",{error});}
+              if(g_networkReady){std::string error;if(!mountSmbWithUi(share,false,error))modalMessage("SMB connection failed",{uiText(error)});}
               else modalMessageStatic("Network unavailable",{"The share was saved, but network services could not be initialized."});
               sel=(int)shares.size();rebuild=true;
             }
@@ -5396,24 +5398,24 @@ static void networkSharesScreen(){
             const int action=dropdown({{54,listY+(sel-top)*rowHeight,SW-108,rowHeight},drawPage},actions,4,-1,true);
             if(action==0){
               std::string error;
-              if(mounted){if(!UnmountSmb(share.id,&error))modalMessage("SMB disconnect failed",{error});}
-              else if(registered){if(!mountSmbWithUi(share,true,error))modalMessage("SMB reconnect failed",{error});}
+              if(mounted){if(!UnmountSmb(share.id,&error))modalMessage("SMB disconnect failed",{uiText(error)});}
+              else if(registered){if(!mountSmbWithUi(share,true,error))modalMessage("SMB reconnect failed",{uiText(error)});}
               else if(!g_networkReady)modalMessageStatic("Network unavailable",{"Network services could not be initialized."});
-              else if(!mountSmbWithUi(share,false,error))modalMessage("SMB connection failed",{error});
+              else if(!mountSmbWithUi(share,false,error))modalMessage("SMB connection failed",{uiText(error)});
               rebuild=true;
             } else if(action==1){
               SmbShare edited=share;
               if(editSmbShare(edited,false)){
                 std::string error;
-                if(registered&&!UnmountSmb(share.id,&error)){modalMessage("SMB disconnect failed",{error});continue;}
+                if(registered&&!UnmountSmb(share.id,&error)){modalMessage("SMB disconnect failed",{uiText(error)});continue;}
                 share=std::move(edited);saveSmbShares(shares);
-                if((registered||share.auto_mount)&&g_networkReady&&!mountSmbWithUi(share,false,error))modalMessage("SMB connection failed",{error});
+                if((registered||share.auto_mount)&&g_networkReady&&!mountSmbWithUi(share,false,error))modalMessage("SMB connection failed",{uiText(error)});
                 rebuild=true;
               }
             } else if(action==2){share.auto_mount=!share.auto_mount;saveSmbShares(shares);rebuild=true;}
             else if(action==3&&confirmBox("Remove SMB share?",{share.name,"",uiText("No files on the server will be deleted.")})){
               std::string error;
-              if(registered&&!UnmountSmb(share.id,&error)){modalMessage("SMB disconnect failed",{error});continue;}
+              if(registered&&!UnmountSmb(share.id,&error)){modalMessage("SMB disconnect failed",{uiText(error)});continue;}
               const std::string root=SmbRootPath(share.id);shares.erase(shares.begin()+sel-1);saveSmbShares(shares);
               removeFavoritePathsBelow(root);sel=std::max(0,sel-1);rebuild=true;
             }
@@ -5435,7 +5437,7 @@ static bool ensurePathMounted(const std::string &path){
       if(!g_networkReady){modalMessageStatic("Network unavailable",{"Network services could not be initialized."});return false;}
       std::string error;
       if(mountSmbWithUi(share,false,error))return true;
-      modalMessage("SMB connection failed",{share.name,error});return false;
+      modalMessage("SMB connection failed",{share.name,uiText(error)});return false;
     }
   }
   return true;
@@ -5465,26 +5467,26 @@ struct BrowserItem{
 static std::vector<BrowserItem> browserItems(const std::string &current,bool &opened,bool imageOnly=false){
   std::vector<BrowserItem> items;opened=true;
   if(current.empty()){
-    items.push_back({"SD card","sdmc:/",BrowserItemKind::Location,true,0,{}});
+    items.push_back({uiText("SD card"),"sdmc:/",BrowserItemKind::Location,true,0,{}});
     for(const auto &usb:Vita3KLauncher::Storage::ListUsbLocations())
       items.push_back({usb.label,usb.path,BrowserItemKind::Location,true,0,usb.id});
     for(const auto &share:loadSmbSharesFromStore()){
       const bool mounted=Vita3KLauncher::Storage::IsSmbMounted(share.id);
-      const std::string label="SMB - "+(share.name.empty()?share.share:share.name)+(mounted?"":" (disconnected)");
+      const std::string label="SMB - "+(share.name.empty()?share.share:share.name)+(mounted?std::string{}:uiText(" (disconnected)"));
       items.push_back({label,Vita3KLauncher::Storage::SmbBrowsePath(share),BrowserItemKind::Smb,true,0});
     }
     for(const auto &favorite:loadFavoriteFolders())
-      items.push_back({"Pinned - "+favorite,favorite,BrowserItemKind::Location,true,0});
-    items.push_back({"Manage SMB shares","",BrowserItemKind::ManageSmb,true,0});
+      items.push_back({uiText("Pinned - ")+favorite,favorite,BrowserItemKind::Location,true,0});
+    items.push_back({uiText("Manage SMB shares"),"",BrowserItemKind::ManageSmb,true,0});
     return items;
   }
-  if(!imageOnly&&!g_fileClipboard.path.empty())items.push_back({std::string("[ Paste ")+(g_fileClipboard.move?"moved":"copied")+" item here ]",current,BrowserItemKind::Paste,true,0});
+  if(!imageOnly&&!g_fileClipboard.path.empty())items.push_back({uiText(g_fileClipboard.move?"[ Paste moved item here ]":"[ Paste copied item here ]"),current,BrowserItemKind::Paste,true,0});
   if(!imageOnly){
     auto favorites=loadFavoriteFolders();
     const bool pinned=std::any_of(favorites.begin(),favorites.end(),[&](const std::string &path){return pathIdentity(path)==pathIdentity(current);});
-    items.push_back({pinned?"[ Unpin this folder ]":"[ Pin this folder ]",current,BrowserItemKind::Favorite,true,0});
+    items.push_back({uiText(pinned?"[ Unpin this folder ]":"[ Pin this folder ]"),current,BrowserItemKind::Favorite,true,0});
   }
-  items.push_back({"[ .. locations / parent ]",parentFolder(current),BrowserItemKind::Up,true,0});
+  items.push_back({uiText("[ .. locations / parent ]"),parentFolder(current),BrowserItemKind::Up,true,0});
   DIR *directory=opendir(current.c_str());
   if(!directory){opened=false;return items;}
   std::vector<BrowserItem> entries;struct dirent *entry;
@@ -5630,7 +5632,7 @@ static bool runFileBrowser(std::string *selectedImage=nullptr,const std::string 
         } else if(current.empty()){rebuild=true;continue;}
       }
       const auto drawPage = [&] {
-        clearUiBackground();drawLocalizedHeader(imageMode?"Select local cover":"File manager",current.empty()?"Locations":current.c_str());
+        clearUiBackground();drawLocalizedHeader(imageMode?"Select local cover":"File manager",current.empty()?tr("Locations"):current.c_str());
         int columnX,columnWidth,labelX,valueX;listCol(&columnX,&columnWidth,&labelX,&valueX);
         glassPanel(columnX-12,listY-10,columnWidth+24,std::min(count,visible)*rowHeight+18);
         for(int row=0;row<visible&&top+row<count;row++){
@@ -5681,7 +5683,7 @@ static bool runFileBrowser(std::string *selectedImage=nullptr,const std::string 
               std::string error;
               if(Vita3KLauncher::Storage::SafelyEjectUsb(selected.storageId,&error)){
                 toastStatic("USB drive can now be removed");rebuild=true;
-              } else modalMessage("USB eject failed",{error});
+              } else modalMessage("USB eject failed",{uiText(error)});
             }
             beginScreenFx();
           }
@@ -5781,7 +5783,7 @@ static void launcherSettingsScreen() {
       const bool updateSelected=sel==updateRow;
       drawButtonPanel(buttonX,buttonY,buttonWidth,buttonHeight,updateSelected);
       drawTextC(g_font,SW/2,buttonY+(buttonHeight-fontHeight(g_font))/2,
-                "Check for Updates",updateSelected?COL_VAL:COL_TXT);
+                tr("Check for Updates"),updateSelected?COL_VAL:COL_TXT);
       const std::string status=launcherUpdateStatusText();
       drawTextC(g_font_sm,SW/2,buttonY+buttonHeight+8,status.c_str(),updateSelected?COL_VAL:COL_DIM);
       FootItem helpFooter[4]={{"A","Choose"},{"X","Help"}};int hintCount=2;
@@ -5871,17 +5873,17 @@ static void homebrewModulesScreen(){
   auto installRow=[&](){
     const ModuleEntry &entry=modules_entry(sel);
     std::atomic_bool cancel{false};
-    drawSetupProgress(0,"Contacting GitHub",entry.repo,false);presentUi();
+    drawSetupProgress(0,tr("Contacting GitHub"),entry.repo,false);presentUi();
     std::string error;
     const int result=modules_install(sel,&cancel,error);
     modules_refresh();
     if(result==MODULE_OK)
-      toast((std::string(entry.name)+" installed").c_str());
+      toast(uiFormat("%s installed",entry.name).c_str());
     else if(result==MODULE_UP_TO_DATE)
-      toast((std::string(entry.name)+" is already up to date").c_str());
+      toast(uiFormat("%s is already up to date",entry.name).c_str());
     else
       modalMessage(modules_error_text(result),
-        {error.empty()?std::string("The module could not be installed."):error});
+        {error.empty()?uiText("The module could not be installed."):uiText(error)});
     beginScreenFx();
   };
 
@@ -5920,8 +5922,8 @@ static void homebrewModulesScreen(){
       const bool installed=modules_installed(row);
       const char *tag=modules_installed_tag(row);
       const std::string value=installed
-        ?(tag&&*tag?std::string("Installed ")+tag:std::string("Installed"))
-        :std::string("Not installed");
+        ?(tag&&*tag?uiFormat("Installed %s",tag):uiText("Installed"))
+        :uiText("Not installed");
       // Green only ever means the file is on the card, so a failed install can
       // never read as a successful one.
       const SDL_Color installedColor{120,215,130,255};
@@ -5950,14 +5952,14 @@ static void libraryStorageScreen(){
       drawRowHighlight(columnX,(int)g_hy,columnWidth,rowHeight-inset*2);
       const auto shares=loadSmbSharesFromStore();size_t mounted=0;
       for(const auto &share:shares)if(Vita3KLauncher::Storage::IsSmbMounted(share.id))mounted++;
-      const std::string smbValue=std::to_string(mounted)+" / "+std::to_string(shares.size())+" connected";
+      const std::string smbValue=uiFormat("%d / %d connected",(int)mounted,(int)shares.size());
       char compatValue[48];
-      if(compatdb_loaded()) snprintf(compatValue,sizeof(compatValue),"%d titles",compatdb_count());
+      if(compatdb_loaded()) snprintf(compatValue,sizeof(compatValue),tr("%d titles"),compatdb_count());
       else snprintf(compatValue,sizeof(compatValue),"%s","Not downloaded");
       modules_refresh();
       int installedModules=0;
       for(int i=0;i<modules_count();i++)if(modules_installed(i))installedModules++;
-      const std::string moduleValue=std::to_string(installedModules)+" / "+std::to_string(modules_count())+" installed";
+      const std::string moduleValue=uiFormat("%d / %d installed",installedModules,modules_count());
       const char *labels[rowCount]={"File manager","Firmware setup","SMB network shares","Download covers","Compatibility database","Homebrew modules","Library filters"};
       const char *values[rowCount]={"SD / USB / SMB",firmware_is_installed()?"Installed":"Not installed",smbValue.c_str(),"SteamGridDB",compatValue,moduleValue.c_str(),">"};
       for(int row=0;row<rowCount;row++){const std::string_view label=LauncherLocalization::Translate(labels[row]);
@@ -6409,12 +6411,12 @@ static void runSettingsRoot(SDL_GameController *pad,const char *ctx){
       const int slot=rowY(index);const bool current=index==sel;
       if(global&&index==0){
         const char *theme=storeGet(g_global,"Wrapper/Theme","xmb");
-        const char *value=!strcmp(theme,"classic")?"Classic":"XMB (PS3)";
+        const char *value=tr(!strcmp(theme,"classic")?"Classic":"XMB (PS3)");
         const std::string_view label=LauncherLocalization::Translate("Launcher");
         drawSettingsRowText(label.data(),value,slot,columnWidth,labelX,valueX,current,current?COL_VAL:COL_TXT,current?COL_VAL:COL_DIM,false,rowHeight);
       } else if(global&&index==1){
         const std::string_view label=LauncherLocalization::Translate("Library & storage");
-        drawSettingsRowText(label.data(),"files / firmware / network",slot,columnWidth,labelX,valueX,current,current?COL_VAL:COL_TXT,current?COL_VAL:COL_DIM,false,rowHeight);
+        drawSettingsRowText(label.data(),tr("files / firmware / network"),slot,columnWidth,labelX,valueX,current,current?COL_VAL:COL_TXT,current?COL_VAL:COL_DIM,false,rowHeight);
       } else if(global&&index==2){
         const std::string_view label=LauncherLocalization::Translate("Users");
         const std::string &userValue=activeUserSummary();
@@ -6424,7 +6426,7 @@ static void runSettingsRoot(SDL_GameController *pad,const char *ctx){
         const int screen=(global&&index==3)||(!global&&index==0)?SCR_FRAMEGEN:emulatorOrder[offset];
         const char *value=">";
         std::string frameValue;
-        if(screen==SCR_FRAMEGEN){frameValue=!lsfgDllInstalled()?"Lossless.dll missing":(!strcmp(iniGet("switch-lsfg-enabled","false"),"true")?"LSFG 2x enabled":"Off");value=frameValue.c_str();}
+        if(screen==SCR_FRAMEGEN){frameValue=uiText(!lsfgDllInstalled()?"Lossless.dll missing":(!strcmp(iniGet("switch-lsfg-enabled","false"),"true")?"LSFG 2x enabled":"Off"));value=frameValue.c_str();}
         const std::string_view label=LauncherLocalization::Translate(g_screens[screen].title);
         drawSettingsRowText(label.data(),value,slot,columnWidth,labelX,valueX,current,current?COL_VAL:COL_TXT,current?COL_VAL:COL_DIM,false,rowHeight);
       }
@@ -6526,6 +6528,31 @@ static void modalMessage(const char *title,const std::vector<std::string> &lines
 
 static std::string uiText(const char *text){
   return std::string(LauncherLocalization::Translate(text?text:""));
+}
+// Text that reaches the screen through a variable: the error of a worker, a status, the label of a row. Text
+// without a translation, such as the name of a file or an error of the system, is shown as it is.
+static std::string uiText(const std::string &text){
+  const std::string_view whole=LauncherLocalization::Translate(text);
+  if(whole.data()!=text.data()) return std::string(whole);
+  // A failure followed by what became of its rollback is two messages with a space between them.
+  for(size_t end=text.find(". ");end!=std::string::npos;end=text.find(". ",end+1)){
+    const std::string first=text.substr(0,end+1),second=text.substr(end+2);
+    const std::string_view shownFirst=LauncherLocalization::Translate(first);
+    const std::string_view shownSecond=LauncherLocalization::Translate(second);
+    if(shownFirst.data()!=first.data()&&shownSecond.data()!=second.data())
+      return std::string(shownFirst)+' '+std::string(shownSecond);
+  }
+  return text;
+}
+// A translated message with values in it. The format is the text to translate; its arguments keep their order
+// in every language.
+static std::string uiFormat(const char *format,...){
+  char text[768];
+  va_list arguments;
+  va_start(arguments,format);
+  vsnprintf(text,sizeof(text),tr(format),arguments);
+  va_end(arguments);
+  return text;
 }
 
 static void modalMessageStatic(const char *title,std::initializer_list<const char*> lines){
@@ -6680,7 +6707,7 @@ static void vistaOffer(){
     modalMessageStatic("Vista downloaded",{"Saved to sdmc:/switch/vista/vista.nro.",
       "Install Xenosphere (aks796.github.io/xenosphere), then start Vista from a HOME menu icon."});
   else if(!transfer.cancel)
-    modalMessage("Download failed",{error});
+    modalMessage("Download failed",{uiText(error)});
 }
 #endif
 
@@ -6694,16 +6721,16 @@ static std::string installedReleaseTag(){
 static std::string launcherUpdateStatusText(){
   LauncherUpdateSnapshot snapshot=LauncherUpdate_GetSnapshot();
   switch(snapshot.state){
-    case LauncherUpdateState::Checking:return "Checking...";
-    case LauncherUpdateState::UpdateAvailable:return "Version "+snapshot.release.tag+" available";
-    case LauncherUpdateState::UpToDate:return "Up to date";
-    case LauncherUpdateState::Downloading:return "Downloading...";
-    case LauncherUpdateState::ReadyToInstall:return "Ready to install";
-    case LauncherUpdateState::Installing:return "Installing...";
-    case LauncherUpdateState::Installed:return "Installed";
-    case LauncherUpdateState::Cancelled:return "Cancelled";
-    case LauncherUpdateState::Error:return "Check failed";
-    default:return "Installed "+installedReleaseTag();
+    case LauncherUpdateState::Checking:return uiText("Checking...");
+    case LauncherUpdateState::UpdateAvailable:return uiFormat("Version %s available",snapshot.release.tag.c_str());
+    case LauncherUpdateState::UpToDate:return uiText("Up to date");
+    case LauncherUpdateState::Downloading:return uiText("Downloading...");
+    case LauncherUpdateState::ReadyToInstall:return uiText("Ready to install");
+    case LauncherUpdateState::Installing:return uiText("Installing...");
+    case LauncherUpdateState::Installed:return uiText("Installed");
+    case LauncherUpdateState::Cancelled:return uiText("Cancelled");
+    case LauncherUpdateState::Error:return uiText("Check failed");
+    default:return uiFormat("Installed %s",installedReleaseTag().c_str());
   }
 }
 
@@ -6721,7 +6748,7 @@ static std::vector<std::string> wrapReleaseNotes(const std::string &notes,int ma
     if(end==std::string::npos)break;
     start=end+1;
   }
-  if(output.empty())output.push_back("No release notes were provided.");
+  if(output.empty())output.push_back(uiText("No release notes were provided."));
   return output;
 }
 
@@ -6775,15 +6802,15 @@ static void runUpdateScreen(){
     glassPanel(panelX,panelY,panelW,panelH);
     std::string status,detail;
     switch(snapshot.state){
-      case LauncherUpdateState::Idle:status="Ready to check for updates";break;
-      case LauncherUpdateState::Checking:status="Checking GitHub releases...";break;
+      case LauncherUpdateState::Idle:status=uiText("Ready to check for updates");break;
+      case LauncherUpdateState::Checking:status=uiText("Checking GitHub releases...");break;
       case LauncherUpdateState::UpdateAvailable:
-        status="Version "+snapshot.release.tag+" is available";
-        detail="Installed: "+installedReleaseTag()+"    Asset: "+snapshot.release.assetName;break;
+        status=uiFormat("Version %s is available",snapshot.release.tag.c_str());
+        detail=uiFormat("Installed: %s    Asset: %s",installedReleaseTag().c_str(),snapshot.release.assetName.c_str());break;
       case LauncherUpdateState::UpToDate:
-        status="You are up to date";detail="Installed: "+installedReleaseTag();break;
+        status=uiText("You are up to date");detail=uiFormat("Installed: %s",installedReleaseTag().c_str());break;
       case LauncherUpdateState::Downloading:{
-        status="Downloading "+snapshot.release.assetName;
+        status=uiFormat("Downloading %s",snapshot.release.assetName.c_str());
         char progress[128];
         if(snapshot.total)snprintf(progress,sizeof(progress),"%.1f / %.1f MiB    %llu%%",
           snapshot.downloaded/1048576.0,snapshot.total/1048576.0,
@@ -6791,11 +6818,11 @@ static void runUpdateScreen(){
         else snprintf(progress,sizeof(progress),"%.1f MiB",snapshot.downloaded/1048576.0);
         detail=progress;break;
       }
-      case LauncherUpdateState::ReadyToInstall:status="Download verified";break;
-      case LauncherUpdateState::Installing:status="Installing update...";break;
-      case LauncherUpdateState::Installed:status="Update installed";break;
-      case LauncherUpdateState::Cancelled:status="Update cancelled";break;
-      case LauncherUpdateState::Error:status="Update failed";detail=snapshot.error;break;
+      case LauncherUpdateState::ReadyToInstall:status=uiText("Download verified");break;
+      case LauncherUpdateState::Installing:status=uiText("Installing update...");break;
+      case LauncherUpdateState::Installed:status=uiText("Update installed");break;
+      case LauncherUpdateState::Cancelled:status=uiText("Update cancelled");break;
+      case LauncherUpdateState::Error:status=uiText("Update failed");detail=uiText(snapshot.error);break;
     }
     std::string shownStatus=fittedText(g_font_big,status,panelW-64);
     drawTextC(g_font_big,SW/2,panelY+28,shownStatus.c_str(),COL_VAL);
@@ -6809,7 +6836,7 @@ static void runUpdateScreen(){
     }
     if(!snapshot.release.notes.empty()){
       int notesY=panelY+(snapshot.state==LauncherUpdateState::Downloading?190:150);
-      drawText(g_font,panelX+32,notesY,"Release notes",COL_HI);
+      drawText(g_font,panelX+32,notesY,tr("Release notes"),COL_HI);
       notesY+=fontHeight(g_font)+12;
       auto notes=wrapReleaseNotes(snapshot.release.notes,panelW-64);
       SDL_Rect clip={panelX+28,notesY-4,panelW-56,std::max(1,panelY+panelH-notesY-18)};
@@ -6842,7 +6869,7 @@ static void drawUpdateNotification(){
   const int reserve=measureFooter(footer.data(),(int)footer.size()).height;
   const int width=std::min(540,SW-40),height=92,x=SW-width-24,y=SH-reserve-height-12;
   roundedPanel(x,y,width,height,COL_CARD,COL_SEL);
-  const std::string title="Vita3K-nx "+g_updateNoticeTag+" is available";
+  const std::string title=uiFormat("Vita3K-nx %s is available",g_updateNoticeTag.c_str());
   drawText(g_font,x+22,y+16,fittedText(g_font,title,width-44).c_str(),COL_VAL);
   drawText(g_font_sm,x+22,y+54,LauncherLocalization::Translate("Settings > Launcher > Check for Updates").data(),COL_TXT);
 }
@@ -7030,7 +7057,7 @@ static void downloadCover(Game &g,const DropdownAnchor &anchor) {
     toastStatic("Searching SteamGridDB...");
     std::vector<GridDbGameResult> matches;
     int searchResult=GRIDDB_CANCELLED;
-    if(!runCancellableNetworkTask("Download cover","Searching SteamGridDB...",
+    if(!runCancellableNetworkTask("Download cover",uiText("Searching SteamGridDB..."),
        [&](const std::atomic_bool &cancel){ searchResult=griddb_search_games(key,query,matches,&cancel); })) return;
     if(searchResult==GRIDDB_NO_KEY){
       if(!promptAndSaveSteamGridDbKey("SteamGridDB API key rejected",false)) return;
@@ -7038,10 +7065,10 @@ static void downloadCover(Game &g,const DropdownAnchor &anchor) {
       continue;
     }
     if(searchResult!=GRIDDB_OK&&searchResult!=GRIDDB_NOT_FOUND){
-      modalMessage("Cover search failed",{std::string(gridDbErrorText(searchResult))});
+      modalMessage("Cover search failed",{uiText(gridDbErrorText(searchResult))});
       return;
     }
-    std::vector<std::string> labels={"Custom search..."};
+    std::vector<std::string> labels={uiText("Custom search...")};
     for(const auto &match:matches) labels.push_back(match.name);
     std::vector<const char*> names;
     names.reserve(labels.size());
@@ -7062,14 +7089,14 @@ static void downloadCover(Game &g,const DropdownAnchor &anchor) {
   toastStatic("Loading available artwork...");
   std::vector<GridDbArtwork> artworks;
   int result=GRIDDB_CANCELLED;
-  if(!runCancellableNetworkTask("Download cover","Loading available artwork...",
+  if(!runCancellableNetworkTask("Download cover",uiText("Loading available artwork..."),
      [&](const std::atomic_bool &cancel){ result=griddb_fetch_artworks(key,selectedGame.id,artworks,&cancel); })) return;
-  if(result!=GRIDDB_OK){ modalMessage("Artwork search failed",{std::string(gridDbErrorText(result))}); return; }
+  if(result!=GRIDDB_OK){ modalMessage("Artwork search failed",{uiText(gridDbErrorText(result))}); return; }
   int artworkIndex=chooseCoverArtwork(artworks,selectedGame.name.c_str());
   if(artworkIndex<0) return;
 
   toastStatic("Downloading selected cover...");
-  const bool continueArtwork=runCancellableNetworkTask("Download cover","Downloading selected cover...",
+  const bool continueArtwork=runCancellableNetworkTask("Download cover",uiText("Downloading selected cover..."),
      [&](const std::atomic_bool &cancel){ result=griddb_download_image(artworks[artworkIndex].url,coverPath(g),&cancel); });
   if(result!=GRIDDB_OK){ if(continueArtwork) toastStatic("Cover download failed"); return; }
   reloadCover(g);
@@ -7086,7 +7113,7 @@ static void downloadCover(Game &g,const DropdownAnchor &anchor) {
     toastStatic("Cover downloaded. No background artwork was found."); return;
   }
   if(result!=GRIDDB_OK){
-    modalMessage("Background search failed",{"Cover downloaded",uiText(gridDbErrorText(result))}); return;
+    modalMessage("Background search failed",{uiText("Cover downloaded"),uiText(gridDbErrorText(result))}); return;
   }
   const int backgroundIndex=chooseCoverArtwork(backgrounds,selectedGame.name.c_str(),true);
   if(backgroundIndex<0){ toastStatic("Cover downloaded"); return; }
@@ -7094,7 +7121,7 @@ static void downloadCover(Game &g,const DropdownAnchor &anchor) {
      [&](const std::atomic_bool &cancel){ result=griddb_download_image(backgrounds[backgroundIndex].url,backgroundPath(g),&cancel); });
   if(result==GRIDDB_OK){ reloadBackground(g); toastStatic("Cover and background downloaded"); }
   else if(result!=GRIDDB_CANCELLED)
-    modalMessage("Background download failed",{"Cover downloaded",uiText(gridDbErrorText(result))});
+    modalMessage("Background download failed",{uiText("Cover downloaded"),uiText(gridDbErrorText(result))});
 }
 
 static void importCoverFromFile(Game &g){
@@ -7173,13 +7200,13 @@ static void downloadCompatibilityDatabase(){
   if(!g_networkReady){toastStatic("No network connection is available");return;}
   int result=COMPATDB_NO_NET;
   if(!runCancellableNetworkTask("Compatibility database",
-        "Checking Vita3K for a newer compatibility database",
+        uiText("Checking Vita3K for a newer compatibility database"),
         [&](const std::atomic_bool &cancel){result=compatdb_update(CACHE_DIR,&cancel);}))
     return;
   switch(result){
     case COMPATDB_OK:{
       char message[128];
-      snprintf(message,sizeof(message),"%d titles in the compatibility database",compatdb_count());
+      snprintf(message,sizeof(message),tr("%d titles in the compatibility database"),compatdb_count());
       toast(message);
       break;
     }
@@ -7212,7 +7239,7 @@ static void downloadAllCovers() {
   if(pending.empty()){ toastStatic("All artwork already downloaded"); return; }
   std::atomic_int ok{0},fail{0};
   std::vector<ArtworkResult> downloaded;
-  const std::string detail=std::to_string(pending.size())+" "+uiText("games queued");
+  const std::string detail=uiFormat("%d games queued",(int)pending.size());
   std::atomic_int lastResult{GRIDDB_OK};
   const bool finished=runCancellableNetworkTask("Downloading artwork",detail.c_str(),[&](const std::atomic_bool &taskCancel){
     for(const auto &job:pending){
@@ -7276,7 +7303,7 @@ static bool pickIcon(Game &g, char *outPath, size_t outSize) {
   std::string key = storeGet(g_global,"Wrapper/SteamGridDBKey","");
   if(!key.empty()){
     int nf=0;
-    runCancellableNetworkTask("Choose an icon","Fetching icons for "+g.title,
+    runCancellableNetworkTask("Choose an icon",uiFormat("Fetching icons for %s",g.title.c_str()),
       [&](const std::atomic_bool &cancel){nf=griddb_fetch_icons(key,g.title,tmp,14,&cancel);});
     for(int i=0;i<nf;i++){ char p[300]; snprintf(p,sizeof(p),"%s/gicon_%d.png",tmp.c_str(),i); paths.push_back(p); }
   }
@@ -7365,13 +7392,13 @@ static void forwarderWizard(Game &g) {
     if(!icon[0]){ toastStatic("Pick an icon first"); return; }
     clearUiBackground();
     drawLocalizedHeader("Creating HOME shortcut", g.title.c_str());
-    drawTextC(g_font, SW/2, SH/2, "Building + installing forwarder...", COL_TXT);
+    drawTextC(g_font, SW/2, SH/2, tr("Building + installing forwarder..."), COL_TXT);
     presentUi();
     appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
     char err[256]={0}; bool ok=forwarder_create(g.key,name,icon,err,sizeof(err));
     appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
     if(ok){ toastStatic("HOME shortcut installed"); done=true; }
-    else modalMessage("Shortcut failed", { err[0]?err:uiText("Unknown error"), "", uiText("A HOME forwarder needs sigpatches on your CFW.") });
+    else modalMessage("Shortcut failed", { err[0]?uiText(err):uiText("Unknown error"), "", uiText("A HOME forwarder needs sigpatches on your CFW.") });
     beginScreenFx();
   };
   auto activate=[&](){
@@ -8033,9 +8060,9 @@ static void fwProgressCb(int idx, int total, int pct, const char *label,
   char msg[220];
   if (dltotal > 0) {
     const double totMB = (double)dltotal / (1024.0 * 1024.0);
-    snprintf(msg, sizeof(msg), "%s  (%d/%d)    %.0f / %.0f MB    %.1f MB/s", label, idx, total, dlMB, totMB, mbps);
+    snprintf(msg, sizeof(msg), "%s  (%d/%d)    %.0f / %.0f MB    %.1f MB/s", tr(label), idx, total, dlMB, totMB, mbps);
   } else {
-    snprintf(msg, sizeof(msg), "%s  (%d/%d)    %.0f MB    %.1f MB/s", label, idx, total, dlMB, mbps);
+    snprintf(msg, sizeof(msg), "%s  (%d/%d)    %.0f MB    %.1f MB/s", tr(label), idx, total, dlMB, mbps);
   }
   drawSetupProgress(pct, msg);
 }
@@ -8098,10 +8125,10 @@ static void firmwareSetupFlow() {
       return true;
     }
     std::vector<std::string> lines = {
-      "Copy the PS Vita firmware PUP files into:",
+      uiText("Copy the PS Vita firmware PUP files into:"),
       "sdmc:/switch/vita3k/install/",
       "",
-      "Missing or invalid:" };
+      uiText("Missing or invalid:") };
     for(auto &m : missing) lines.push_back("   " + m);
     modalMessage("Firmware files not found", lines);
     beginScreenFx();
@@ -8140,19 +8167,19 @@ static void firmwareSetupFlow() {
     drawLocalizedHeader("Firmware setup", nullptr);
     glassPanel(bx-24,cy-22,bw+48,154);
     SDL_Color sc = installed ? (SDL_Color){120,215,130,255} : (SDL_Color){240,160,95,255};
-    char st[96]; snprintf(st,sizeof(st),"Firmware: %s", installed?"Installed":"Not installed");
+    char st[96]; snprintf(st,sizeof(st),tr("Firmware: %s"), tr(installed?"Installed":"Not installed"));
     drawTextC(g_font_big, SW/2, cy, st, sc);
-    drawTextC(g_font_sm, SW/2, cy+58, "The PS Vita firmware provides system fonts, video", COL_DIM);
-    drawTextC(g_font_sm, SW/2, cy+84, "playback and the on-screen dialogs games rely on.", COL_DIM);
+    drawTextC(g_font_sm, SW/2, cy+58, tr("The PS Vita firmware provides system fonts, video"), COL_DIM);
+    drawTextC(g_font_sm, SW/2, cy+84, tr("playback and the on-screen dialogs games rely on."), COL_DIM);
     { bool cur=sel==0;
       drawButtonPanel(bx,by0,bw,bh,cur);
-      drawTextC(g_font, SW/2, by0+(bh-fontHeight(g_font))/2, "Download & install firmware  (~350 MB)", cur?COL_VAL:COL_TXT); }
+      drawTextC(g_font, SW/2, by0+(bh-fontHeight(g_font))/2, tr("Download & install firmware  (~350 MB)"), cur?COL_VAL:COL_TXT); }
     { bool cur=sel==1;
       drawButtonPanel(bx,by1,bw,bh,cur);
-      drawTextC(g_font, SW/2, by1+(bh-fontHeight(g_font))/2, "Open file manager for PUP files", cur?COL_VAL:COL_TXT); }
+      drawTextC(g_font, SW/2, by1+(bh-fontHeight(g_font))/2, tr("Open file manager for PUP files"), cur?COL_VAL:COL_TXT); }
     { bool cur=sel==2;
       drawButtonPanel(bx,by2,bw,bh,cur);
-      drawTextC(g_font, SW/2, by2+(bh-fontHeight(g_font))/2, "Install staged PUP files", cur?COL_VAL:COL_TXT); }
+      drawTextC(g_font, SW/2, by2+(bh-fontHeight(g_font))/2, tr("Install staged PUP files"), cur?COL_VAL:COL_TXT); }
     FootItem footer[]={{"A","Select"},{"B","Back"}};
     drawFooterHints(footer,2,SH-26);
     drawFadeIn();
@@ -8428,9 +8455,9 @@ static void runAppletInstaller(){
     const int textWidth=panelWidth-(100),lineHeight=32;
     std::vector<std::string> messages;
     auto localized=[](const char *source){return std::string(LauncherLocalization::Translate(source));};
-    if(state==State::Installed)messages={localized("Installed on the HOME Menu."),"You can close this installer and launch Vita3K from HOME."};
-    else if(state==State::Failed)messages={localized("Installation failed"),error};
-    else if(state==State::Installing)messages={localized("Installing HOME Menu shortcut..."),"Please wait while the shortcut is committed safely."};
+    if(state==State::Installed)messages={localized("Installed on the HOME Menu."),localized("You can close this installer and launch Vita3K from HOME.")};
+    else if(state==State::Failed)messages={localized("Installation failed"),uiText(error)};
+    else if(state==State::Installing)messages={localized("Installing HOME Menu shortcut..."),localized("Please wait while the shortcut is committed safely.")};
     else messages={localized("Vita3K is running in applet mode."),localized("Applet mode has limited memory and is not suitable for emulation."),localized("Install a HOME Menu shortcut to use full memory and normal performance.")};
     int textY=panelY+42;
     for(const std::string &message:messages){const auto lines=wrapTextLines(g_font,message,textWidth);
@@ -8633,8 +8660,8 @@ int main(int argc, char **argv){
     startCoverDecodeWorker();
     startStorageWorker();
   }
-  if(!updateRecoveryOk) modalMessage("Update recovery failed",{updateRecoveryError,uiText("The installed launcher was left unchanged where possible.")});
-  if(!importRecoveryOk) modalMessage("Import recovery failed",{importRecoveryError,uiText("No new installer job was started.")});
+  if(!updateRecoveryOk) modalMessage("Update recovery failed",{uiText(updateRecoveryError),uiText("The installed launcher was left unchanged where possible.")});
+  if(!importRecoveryOk) modalMessage("Import recovery failed",{uiText(importRecoveryError),uiText("No new installer job was started.")});
   loadLibraryOrganization();
   if(!directGameRequested) startGameScan();
 

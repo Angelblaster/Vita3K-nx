@@ -1,5 +1,6 @@
 #include "forwarder.h"
 #include "forwarder_structs.h"
+#include "localization.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -1400,7 +1401,10 @@ bool forwarder_create(const std::string &gameKey, const std::string &name,
         if (err && errSize) {
             const char *hint = (stage == ForwarderStage::Content || stage == ForwarderStage::Metadata)
                 ? ". Check SD space and CFW signature patches." : ".";
-            snprintf(err, errSize, "%s (0x%08X)%s", forwarderStageError(stage), rc, hint);
+            // The result code sits inside the message, so its two parts are translated here
+            const std::string message(LauncherLocalization::Translate(forwarderStageError(stage)));
+            const std::string shownHint(LauncherLocalization::Translate(hint));
+            snprintf(err, errSize, "%s (0x%08X)%s", message.c_str(), rc, shownHint.c_str());
         }
         return false;
     }
