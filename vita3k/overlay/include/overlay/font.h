@@ -60,6 +60,9 @@ struct codepage {
     std::vector<uint8_t> glyph_data;
     char32_t glyph_base = 0;
     float sampler_z = 0.f;
+    // The characters of a compact page, in the order of their places; empty for an ordinary page, which holds
+    // glyph_base .. glyph_base + 255. See fontmgr::set_compact_glyphs.
+    std::vector<char32_t> compact_glyphs;
 
     void initialize_glyphs(char32_t codepage_id, float font_size, const std::vector<uint8_t> &ttf_data, int font_index = 0);
     stbtt_aligned_quad get_char(char32_t c, float &x_advance, float &y_advance);
@@ -81,7 +84,7 @@ private:
         codepage *page = nullptr;
     } codepage_cache;
 
-    static char32_t get_page_id(char32_t c) { return c >> 8; }
+    static char32_t get_page_id(char32_t c);
     static language_class classify(char32_t codepage_id);
     glyph_load_setup get_glyph_files(language_class class_) const;
     codepage *initialize_codepage(char32_t c);
@@ -118,6 +121,9 @@ private:
     static std::vector<std::string> s_system_font_dirs;
     static std::string s_firmware_font_dir;
     static int s_system_lang;
+    static std::vector<char32_t> s_compact_glyphs;
+    // for each Hangul syllable, counted from U+AC00, its place in s_compact_glyphs
+    static std::vector<uint16_t> s_compact_places;
 
     font *find(std::string_view name, int size, bool bold) {
         for (const auto &f : fonts) {
@@ -168,6 +174,20 @@ public:
     static int get_system_lang() {
         return s_system_lang;
     }
+
+    // Hangul syllables that get pages of their own, 256 to a page in the order given, instead of the page of
+    // the 256 code points around each of them. A page is a megabyte per font size, and the syllables of even a
+    // short Korean text are spread over most of the 44 pages of their block. Gathered here, the more common
+    // first (see hangul_common.h), a text needs a few pages. Anything that is not a Hangul syllable, and a
+    // syllable given twice, is left out. Call it before the first text is drawn.
+    static void set_compact_glyphs(const std::vector<char32_t> &glyphs);
+
+    static const std::vector<char32_t> &get_compact_glyphs() {
+        return s_compact_glyphs;
+    }
+
+    // The place of a character among the compact glyphs, or -1 when it has none.
+    static int compact_place(char32_t c);
 
     static void shutdown() {
         delete m_instance;

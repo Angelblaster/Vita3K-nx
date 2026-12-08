@@ -30,6 +30,7 @@
 #define STB_TRUETYPE_IMPLEMENTATION
 #include <stb_truetype.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <iterator>
@@ -40,6 +41,50 @@ fontmgr *fontmgr::m_instance = nullptr;
 std::vector<std::string> fontmgr::s_system_font_dirs;
 std::string fontmgr::s_firmware_font_dir;
 int fontmgr::s_system_lang = 0;
+std::vector<char32_t> fontmgr::s_compact_glyphs;
+std::vector<uint16_t> fontmgr::s_compact_places;
+
+namespace {
+// Page ids of the compact pages. They start past the last page of Unicode (0x10FF).
+constexpr char32_t k_compact_page_base = 0x1100;
+
+constexpr char32_t k_hangul_first = 0xAC00;
+constexpr char32_t k_hangul_last = 0xD7A3;
+constexpr uint16_t k_no_place = 0xFFFF;
+
+// The characters of a compact page, or nothing for an ordinary page.
+std::vector<char32_t> compact_page_glyphs(char32_t codepage_id) {
+    if (codepage_id < k_compact_page_base)
+        return {};
+    const auto &glyphs = fontmgr::get_compact_glyphs();
+    const size_t first = static_cast<size_t>(codepage_id - k_compact_page_base) * codepage::char_count;
+    if (first >= glyphs.size())
+        return {};
+    const size_t count = std::min<size_t>(codepage::char_count, glyphs.size() - first);
+    return { glyphs.begin() + first, glyphs.begin() + first + count };
+}
+} // namespace
+
+void fontmgr::set_compact_glyphs(const std::vector<char32_t> &glyphs) {
+    s_compact_glyphs.clear();
+    s_compact_places.assign(k_hangul_last - k_hangul_first + 1, k_no_place);
+    for (const char32_t c : glyphs) {
+        if (c < k_hangul_first || c > k_hangul_last)
+            continue;
+        uint16_t &place = s_compact_places[c - k_hangul_first];
+        if (place != k_no_place)
+            continue;
+        place = static_cast<uint16_t>(s_compact_glyphs.size());
+        s_compact_glyphs.push_back(c);
+    }
+}
+
+int fontmgr::compact_place(char32_t c) {
+    if (c < k_hangul_first || c > k_hangul_last || s_compact_places.empty())
+        return -1;
+    const uint16_t place = s_compact_places[c - k_hangul_first];
+    return place == k_no_place ? -1 : place;
+}
 
 static bool file_exists(const std::string &path) {
     return fs::exists(fs::path(path));
@@ -49,6 +94,7 @@ void codepage::initialize_glyphs(char32_t codepage_id, float font_size, const st
     glyph_base = (codepage_id * 256);
     glyph_data.resize(bitmap_width * bitmap_height);
     pack_info.resize(256);
+    compact_glyphs = compact_page_glyphs(codepage_id);
 
     stbtt_pack_context context;
     if (!stbtt_PackBegin(&context, glyph_data.data(), bitmap_width, bitmap_height, 0, 1, nullptr)) {
@@ -58,7 +104,20 @@ void codepage::initialize_glyphs(char32_t codepage_id, float font_size, const st
 
     stbtt_PackSetOversampling(&context, oversample, oversample);
 
-    if (!stbtt_PackFontRange(&context, ttf_data.data(), font_index, font_size, (codepage_id * 256), 256, pack_info.data())) {
+    int packed = 0;
+    if (codepage_id >= k_compact_page_base) {
+        std::vector<int> codepoints(compact_glyphs.begin(), compact_glyphs.end());
+        stbtt_pack_range range{};
+        range.font_size = font_size;
+        range.array_of_unicode_codepoints = codepoints.data();
+        range.num_chars = static_cast<int>(codepoints.size());
+        range.chardata_for_range = pack_info.data();
+        packed = codepoints.empty() ? 0 : stbtt_PackFontRanges(&context, ttf_data.data(), font_index, &range, 1);
+    } else {
+        packed = stbtt_PackFontRange(&context, ttf_data.data(), font_index, font_size, (codepage_id * 256), 256, pack_info.data());
+    }
+
+    if (!packed) {
         LOG_ERROR("Font packing failed");
         stbtt_PackEnd(&context);
         return;
@@ -68,8 +127,17 @@ void codepage::initialize_glyphs(char32_t codepage_id, float font_size, const st
 }
 
 stbtt_aligned_quad codepage::get_char(char32_t c, float &x_advance, float &y_advance) {
-    stbtt_aligned_quad quad;
-    stbtt_GetPackedQuad(pack_info.data(), bitmap_width, bitmap_height, (c - glyph_base), &x_advance, &y_advance, &quad, false);
+    stbtt_aligned_quad quad{};
+    int index = static_cast<int>(c - glyph_base);
+    if (glyph_base >= k_compact_page_base * 256) {
+        // a compact page: the place of the character among the characters of the page
+        const int first = static_cast<int>(glyph_base / 256 - k_compact_page_base) * static_cast<int>(char_count);
+        const int place = fontmgr::compact_place(c);
+        index = place - first;
+        if (place < 0 || index < 0 || index >= static_cast<int>(compact_glyphs.size()) || compact_glyphs[index] != c)
+            return quad;
+    }
+    stbtt_GetPackedQuad(pack_info.data(), bitmap_width, bitmap_height, index, &x_advance, &y_advance, &quad, false);
 
     quad.t0 += sampler_z;
     quad.t1 += sampler_z;
@@ -86,7 +154,18 @@ font::font(std::string_view ttf_name, float size, bool bold)
     initialized = true;
 }
 
+char32_t font::get_page_id(char32_t c) {
+    // The compact pages hold Hangul syllables only; every other character keeps the page of its code point.
+    const int place = fontmgr::compact_place(c);
+    if (place >= 0)
+        return k_compact_page_base + static_cast<char32_t>(place) / codepage::char_count;
+    return c >> 8;
+}
+
 language_class font::classify(char32_t codepage_id) {
+    if (codepage_id >= k_compact_page_base)
+        return language_class::hangul;
+
     switch (codepage_id) {
     case 0x00: // Extended ASCII
     case 0x04: // Cyrillic
@@ -353,6 +432,7 @@ codepage *font::initialize_codepage(char32_t c) {
             page->pack_info.resize(codepage::char_count);
             page->glyph_data.resize(codepage::bitmap_width * codepage::bitmap_height, 0);
             page->glyph_base = codepage_id * 256;
+            page->compact_glyphs = compact_page_glyphs(codepage_id);
             page->sampler_z = static_cast<float>(m_glyph_map.size());
             auto ret = page.get();
             m_glyph_map.emplace_back(codepage_id, std::move(page));
