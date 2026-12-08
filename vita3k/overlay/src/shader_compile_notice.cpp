@@ -18,6 +18,8 @@
 #include <overlay/shader_compile_notice.h>
 #include <overlay/types.h>
 
+#include <lang/state.h>
+
 #include <fmt/format.h>
 
 namespace overlay {
@@ -40,9 +42,11 @@ void shader_compile_notice::update_count(uint32_t total_compiled, bool is_vulkan
     m_last_update_time = std::chrono::steady_clock::now();
     visible = true;
 
-    const char *kind = is_vulkan ? "pipeline" : "shader";
-    const char *plural = (total_compiled == 1) ? "" : "s";
-    std::string text = fmt::format("{} {}{} compiled", total_compiled, kind, plural);
+    // In the language of the frontend, like the other screens of the emulator itself
+    const lang::str message = is_vulkan
+        ? (total_compiled == 1 ? lang::str::notice_pipeline_compiled : lang::str::notice_pipelines_compiled)
+        : (total_compiled == 1 ? lang::str::notice_shader_compiled : lang::str::notice_shaders_compiled);
+    std::string text = fmt::format(fmt::runtime(lang::ui(message)), total_compiled);
     m_label.set_text(text);
     m_label.auto_resize();
 

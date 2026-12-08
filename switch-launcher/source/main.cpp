@@ -8881,9 +8881,11 @@ int main(int argc, char **argv){
 
   // envSetNextLoad(path, argv): the emulator parses "-r <TITLEID>" / "--install" from argv.
   // Pass "--return <this launcher>" so the emulator boots us back after installing.
-  if(willInstall){ std::string a=std::string(EMU_NRO)+" --install"; if(!g_forwarderSelfPath.empty()) a+=" --return "+g_forwarderSelfPath; envSetNextLoad(EMU_NRO, a.c_str()); }
+  // "--ui-language" gives it the language of the launcher, for its quick menu and its installer screen.
+  const std::string uiLanguage=" --ui-language "+std::string(LauncherLocalization::CurrentLanguage());
+  if(willInstall){ std::string a=std::string(EMU_NRO)+" --install"+uiLanguage; if(!g_forwarderSelfPath.empty()) a+=" --return "+g_forwarderSelfPath; envSetNextLoad(EMU_NRO, a.c_str()); }
   else if(willChain){
-    std::string args=std::string(EMU_NRO)+" -r "+launchTid;
+    std::string args=std::string(EMU_NRO)+" -r "+launchTid+uiLanguage;
 #ifdef __SWITCH2__
     if(!strcmp(storeGet(g_global,CPU_BOOST_KEY,"false"),"true")) args+=" --cpu-boost";
     if(g_gameShareRequested){

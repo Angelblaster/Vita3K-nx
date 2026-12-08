@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace lang {
 
@@ -41,5 +42,17 @@ bool set_locale(int sys_lang);
 
 // Reset all strings to English defaults.
 void reset_defaults();
+
+// The same string in the language of the frontend instead of the Vita system language. For the emulator's own
+// screens (the Switch quick menu, the shader notice), which the game's language should not change.
+// Until set_ui_locale() is called it is the same as get().
+const std::string &ui(str key);
+
+// Select the catalog of the frontend language. An unknown or empty tag selects English and returns false.
+bool set_ui_locale(std::string_view locale_tag);
+
+// Every Hangul syllable in the strings of a catalog, sorted. The overlay gives them a font page of their own
+// (overlay::fontmgr::set_compact_glyphs).
+std::vector<char32_t> hangul_syllables(std::string_view locale_tag);
 
 } // namespace lang

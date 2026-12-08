@@ -66,7 +66,7 @@ void shader_precompile_progress::set_progress(int done, int total) {
     m_done = done;
     m_total = total;
 
-    m_title_label.set_text(lang::get(lang::str::compiling_shaders));
+    m_title_label.set_text(lang::ui(lang::str::compiling_shaders));
     m_title_label.auto_resize();
 
     if (total > 0) {

@@ -162,5 +162,245 @@
   "overlay.press_ps_to_continue": {
     "message": "Press PS BUTTON to continue",
     "description": "Pause overlay subtitle prompting the user to resume emulation."
+  },
+  "overlay.shader_notice.shader": {
+    "message": "{} shader compiled",
+    "description": "Notice while a game runs: one shader was compiled so far. {} is 1."
+  },
+  "overlay.shader_notice.shaders": {
+    "message": "{} shaders compiled",
+    "description": "Notice while a game runs: the number of shaders compiled so far."
+  },
+  "overlay.shader_notice.pipeline": {
+    "message": "{} pipeline compiled",
+    "description": "Notice while a game runs: one graphics pipeline was compiled so far. {} is 1."
+  },
+  "overlay.shader_notice.pipelines": {
+    "message": "{} pipelines compiled",
+    "description": "Notice while a game runs: the number of graphics pipelines compiled so far."
+  },
+  "switch.quick_menu.title": {
+    "message": "Vita3K quick menu",
+    "description": "Title of the Switch quick menu."
+  },
+  "switch.quick_menu.resume": {
+    "message": "Resume Game",
+    "description": "Quick menu entry: back to the game."
+  },
+  "switch.quick_menu.cpu_boost": {
+    "message": "CPU Boost",
+    "description": "Quick menu entry (Switch 2): CPU boost switch."
+  },
+  "switch.quick_menu.frame_generation": {
+    "message": "Frame generation",
+    "description": "Quick menu entry: LSFG frame generation switch."
+  },
+  "switch.quick_menu.virtual_mouse": {
+    "message": "Virtual mouse",
+    "description": "Quick menu entry: touch pointer moved with the stick."
+  },
+  "switch.quick_menu.gameshare_player": {
+    "message": "GameShare player",
+    "description": "Quick menu entry (Switch 2): who plays during GameShare."
+  },
+  "switch.quick_menu.trophies": {
+    "message": "Trophies",
+    "description": "Quick menu entry and title of the trophy browser."
+  },
+  "switch.quick_menu.cheats": {
+    "message": "Cheats",
+    "description": "Quick menu entry and title of the cheat list."
+  },
+  "switch.quick_menu.settings": {
+    "message": "Settings",
+    "description": "Quick menu entry and title of the in-game settings."
+  },
+  "switch.quick_menu.return_to_launcher": {
+    "message": "Return to launcher",
+    "description": "Quick menu entry: close the game and open the launcher."
+  },
+  "switch.quick_menu.exit_emulator": {
+    "message": "Exit emulator",
+    "description": "Quick menu entry: close the game and the emulator."
+  },
+  "switch.quick_menu.unavailable": {
+    "message": "Unavailable",
+    "description": "Value of a quick menu entry that cannot be used, such as frame generation without Lossless.dll."
+  },
+  "switch.quick_menu.joycon_mouse": {
+    "message": "Joy-Con mouse",
+    "description": "Virtual mouse mode (Switch 2): the Joy-Con as a mouse."
+  },
+  "switch.quick_menu.joystick": {
+    "message": "Joystick",
+    "description": "Virtual mouse mode (Switch 2): the stick."
+  },
+  "switch.quick_menu.guest_only": {
+    "message": "Guest only",
+    "description": "GameShare player (Switch 2): only the other console plays."
+  },
+  "switch.quick_menu.shared": {
+    "message": "Shared",
+    "description": "GameShare player (Switch 2): both consoles play."
+  },
+  "switch.quick_menu.list_empty": {
+    "message": "Nothing to show here",
+    "description": "Shown in an empty list of the quick menu."
+  },
+  "switch.trophies.platinum": {
+    "message": "Platinum",
+    "description": "Trophy grade."
+  },
+  "switch.trophies.gold": {
+    "message": "Gold",
+    "description": "Trophy grade."
+  },
+  "switch.trophies.silver": {
+    "message": "Silver",
+    "description": "Trophy grade."
+  },
+  "switch.trophies.bronze": {
+    "message": "Bronze",
+    "description": "Trophy grade."
+  },
+  "switch.trophies.unknown_grade": {
+    "message": "Trophy",
+    "description": "Shown for a trophy without a known grade."
+  },
+  "switch.trophies.group_progress": {
+    "message": "{} of {} trophies",
+    "description": "Trophy browser: trophies earned and trophies in total for a game, in that order."
+  },
+  "switch.trophies.hidden": {
+    "message": "Hidden trophy",
+    "description": "Name shown for a hidden trophy that is not earned yet."
+  },
+  "switch.trophies.earned": {
+    "message": "Earned",
+    "description": "Value of an earned trophy without a date."
+  },
+  "switch.trophies.list_progress": {
+    "message": "{} of {} earned",
+    "description": "Trophy list: trophies earned and trophies in total, in that order."
+  },
+  "switch.settings.this_session": {
+    "message": "This session",
+    "description": "In-game settings: they last until the game is closed."
+  },
+  "switch.settings.screen_filter": {
+    "message": "Screen filter",
+    "description": "In-game setting."
+  },
+  "switch.settings.filter_none": {
+    "message": "None",
+    "description": "Screen filter value when none is set."
+  },
+  "switch.settings.vsync": {
+    "message": "VSync",
+    "description": "In-game setting."
+  },
+  "switch.settings.stretch": {
+    "message": "Stretch to screen",
+    "description": "In-game setting."
+  },
+  "switch.settings.vblank_rate": {
+    "message": "Vblank rate",
+    "description": "In-game setting."
+  },
+  "switch.settings.vblank_screen": {
+    "message": "Screen",
+    "description": "Vblank rate value: follow the display."
+  },
+  "switch.settings.surface_sync": {
+    "message": "Disable surface sync",
+    "description": "In-game setting."
+  },
+  "switch.settings.audio_volume": {
+    "message": "Audio volume",
+    "description": "In-game setting."
+  },
+  "switch.settings.perf_overlay": {
+    "message": "Performance overlay",
+    "description": "In-game setting."
+  },
+  "switch.settings.perf_detail": {
+    "message": "Overlay detail",
+    "description": "In-game setting."
+  },
+  "switch.settings.perf_position": {
+    "message": "Overlay position",
+    "description": "In-game setting."
+  },
+  "switch.settings.detail_minimum": {
+    "message": "Minimum",
+    "description": "Overlay detail value."
+  },
+  "switch.settings.detail_low": {
+    "message": "Low",
+    "description": "Overlay detail value."
+  },
+  "switch.settings.detail_medium": {
+    "message": "Medium",
+    "description": "Overlay detail value."
+  },
+  "switch.settings.detail_maximum": {
+    "message": "Maximum",
+    "description": "Overlay detail value."
+  },
+  "switch.settings.position_top_left": {
+    "message": "Top left",
+    "description": "Overlay position value."
+  },
+  "switch.settings.position_top_center": {
+    "message": "Top center",
+    "description": "Overlay position value."
+  },
+  "switch.settings.position_top_right": {
+    "message": "Top right",
+    "description": "Overlay position value."
+  },
+  "switch.settings.position_bottom_left": {
+    "message": "Bottom left",
+    "description": "Overlay position value."
+  },
+  "switch.settings.position_bottom_center": {
+    "message": "Bottom center",
+    "description": "Overlay position value."
+  },
+  "switch.settings.position_bottom_right": {
+    "message": "Bottom right",
+    "description": "Overlay position value."
+  },
+  "switch.cheats.enable": {
+    "message": "Enable cheats",
+    "description": "Cheat list: master switch."
+  },
+  "switch.cheats.builtin": {
+    "message": "Built-in database",
+    "description": "Cheat list: where the cheat file comes from."
+  },
+  "switch.cheats.sd_folder": {
+    "message": "From the cheats folder on the SD card",
+    "description": "Cheat list: where the cheat file comes from."
+  },
+  "switch.cheats.code_line": {
+    "message": "{} code line",
+    "description": "Cheat list: number of code lines of a cheat, when it is one."
+  },
+  "switch.cheats.code_lines": {
+    "message": "{} code lines",
+    "description": "Cheat list: number of code lines of a cheat."
+  },
+  "switch.cheats.broken": {
+    "message": "Could not be applied, see the log",
+    "description": "Cheat list: a cheat that failed."
+  },
+  "switch.cheats.unsaved": {
+    "message": "Unsaved changes",
+    "description": "Cheat list status."
+  },
+  "switch.cheats.saved": {
+    "message": "Saved",
+    "description": "Cheat list status."
   }
 }

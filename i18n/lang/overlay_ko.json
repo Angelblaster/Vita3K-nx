@@ -1,4 +1,7 @@
 {
+  "common.ok": {
+    "message": "확인"
+  },
   "common.cancel": {
     "message": "취소"
   },
@@ -11,11 +14,14 @@
   "common.delete": {
     "message": "삭제"
   },
+  "common.submit": {
+    "message": "확인"
+  },
   "common.please_wait": {
     "message": "잠시 기다려 주십시오..."
   },
   "common.an_error_occurred": {
-    "message": "에러기 발생했습니다.\n에러  코드: {}"
+    "message": "에러가 발생했습니다.\n에러 코드: {}"
   },
   "common.could_not_load": {
     "message": "불러오지 못했습니다."
@@ -96,6 +102,204 @@
     "message": "애플리케이션을 시작하기 위한 준비중입니다..."
   },
   "overlay.trophy_earned": {
-    "message": "홈 화면에 애플리케이션이 추가되었습니다."
+    "message": "트로피를 획득했습니다!"
+  },
+  "message.load_app_failed": {
+    "message": "\"{}\"을(를) 불러오지 못했습니다.\n자세한 내용은 vita3k.log의 콘솔 출력을 확인하세요.\n1. 펌웨어를 설치했나요?\n2. 본인의 PS Vita 앱/게임을 다시 덤프해 Vita3K에 설치하세요.\n3. Vitamin의 설치와 실행은 지원하지 않습니다."
+  },
+  "overlay.resume": {
+    "message": "계속하기"
+  },
+  "overlay.exit": {
+    "message": "종료"
+  },
+  "overlay.compiling_shaders": {
+    "message": "셰이더를 컴파일하는 중입니다. 잠시 기다려 주세요..."
+  },
+  "overlay.emulation_paused": {
+    "message": "에뮬레이션 일시 정지"
+  },
+  "overlay.press_ps_to_continue": {
+    "message": "PS 버튼을 누르면 계속합니다"
+  },
+  "overlay.shader_notice.shader": {
+    "message": "셰이더 {}개 컴파일됨"
+  },
+  "overlay.shader_notice.shaders": {
+    "message": "셰이더 {}개 컴파일됨"
+  },
+  "overlay.shader_notice.pipeline": {
+    "message": "파이프라인 {}개 컴파일됨"
+  },
+  "overlay.shader_notice.pipelines": {
+    "message": "파이프라인 {}개 컴파일됨"
+  },
+  "switch.quick_menu.title": {
+    "message": "Vita3K 빠른 메뉴"
+  },
+  "switch.quick_menu.resume": {
+    "message": "게임 계속하기"
+  },
+  "switch.quick_menu.cpu_boost": {
+    "message": "CPU 부스트"
+  },
+  "switch.quick_menu.frame_generation": {
+    "message": "프레임 생성"
+  },
+  "switch.quick_menu.virtual_mouse": {
+    "message": "가상 마우스"
+  },
+  "switch.quick_menu.gameshare_player": {
+    "message": "GameShare 플레이어"
+  },
+  "switch.quick_menu.trophies": {
+    "message": "트로피"
+  },
+  "switch.quick_menu.cheats": {
+    "message": "치트"
+  },
+  "switch.quick_menu.settings": {
+    "message": "설정"
+  },
+  "switch.quick_menu.return_to_launcher": {
+    "message": "런처로 돌아가기"
+  },
+  "switch.quick_menu.exit_emulator": {
+    "message": "에뮬레이터 종료"
+  },
+  "switch.quick_menu.unavailable": {
+    "message": "사용 불가"
+  },
+  "switch.quick_menu.joycon_mouse": {
+    "message": "Joy-Con 마우스"
+  },
+  "switch.quick_menu.joystick": {
+    "message": "스틱"
+  },
+  "switch.quick_menu.guest_only": {
+    "message": "게스트 전용"
+  },
+  "switch.quick_menu.shared": {
+    "message": "공동 조작"
+  },
+  "switch.quick_menu.list_empty": {
+    "message": "표시할 항목이 없습니다"
+  },
+  "switch.trophies.platinum": {
+    "message": "플래티넘"
+  },
+  "switch.trophies.gold": {
+    "message": "골드"
+  },
+  "switch.trophies.silver": {
+    "message": "실버"
+  },
+  "switch.trophies.bronze": {
+    "message": "브론즈"
+  },
+  "switch.trophies.unknown_grade": {
+    "message": "트로피"
+  },
+  "switch.trophies.group_progress": {
+    "message": "트로피 {} / {}개"
+  },
+  "switch.trophies.hidden": {
+    "message": "숨겨진 트로피"
+  },
+  "switch.trophies.earned": {
+    "message": "획득"
+  },
+  "switch.trophies.list_progress": {
+    "message": "{} / {}개 획득"
+  },
+  "switch.settings.this_session": {
+    "message": "이번 실행에만 적용"
+  },
+  "switch.settings.screen_filter": {
+    "message": "화면 필터"
+  },
+  "switch.settings.filter_none": {
+    "message": "없음"
+  },
+  "switch.settings.vsync": {
+    "message": "수직 동기화"
+  },
+  "switch.settings.stretch": {
+    "message": "화면에 맞춰 늘이기"
+  },
+  "switch.settings.vblank_rate": {
+    "message": "Vblank 주파수"
+  },
+  "switch.settings.vblank_screen": {
+    "message": "화면"
+  },
+  "switch.settings.surface_sync": {
+    "message": "서피스 동기화 끄기"
+  },
+  "switch.settings.audio_volume": {
+    "message": "오디오 음량"
+  },
+  "switch.settings.perf_overlay": {
+    "message": "성능 오버레이"
+  },
+  "switch.settings.perf_detail": {
+    "message": "오버레이 정보량"
+  },
+  "switch.settings.perf_position": {
+    "message": "오버레이 위치"
+  },
+  "switch.settings.detail_minimum": {
+    "message": "최소"
+  },
+  "switch.settings.detail_low": {
+    "message": "낮음"
+  },
+  "switch.settings.detail_medium": {
+    "message": "중간"
+  },
+  "switch.settings.detail_maximum": {
+    "message": "최대"
+  },
+  "switch.settings.position_top_left": {
+    "message": "왼쪽 위"
+  },
+  "switch.settings.position_top_center": {
+    "message": "위쪽 가운데"
+  },
+  "switch.settings.position_top_right": {
+    "message": "오른쪽 위"
+  },
+  "switch.settings.position_bottom_left": {
+    "message": "왼쪽 아래"
+  },
+  "switch.settings.position_bottom_center": {
+    "message": "아래쪽 가운데"
+  },
+  "switch.settings.position_bottom_right": {
+    "message": "오른쪽 아래"
+  },
+  "switch.cheats.enable": {
+    "message": "치트 사용"
+  },
+  "switch.cheats.builtin": {
+    "message": "내장 데이터베이스"
+  },
+  "switch.cheats.sd_folder": {
+    "message": "SD 카드의 cheats 폴더"
+  },
+  "switch.cheats.code_line": {
+    "message": "코드 {}줄"
+  },
+  "switch.cheats.code_lines": {
+    "message": "코드 {}줄"
+  },
+  "switch.cheats.broken": {
+    "message": "적용 실패 - 로그를 확인하세요"
+  },
+  "switch.cheats.unsaved": {
+    "message": "저장 안 됨"
+  },
+  "switch.cheats.saved": {
+    "message": "저장됨"
   }
 }

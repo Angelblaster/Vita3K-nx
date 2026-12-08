@@ -38,9 +38,12 @@
 #include <cheat/functions.h>
 #include <display/state.h>
 #include <io/state.h>
+#include <lang/state.h>
 #include <np/trophy/collection.h>
 #include <overlay/controls.h>
 #include <overlay/display_manager.h>
+#include <overlay/font.h>
+#include <overlay/hangul_common.h>
 #include <overlay/pause_overlay.h>
 #include <renderer/functions.h>
 #include <renderer/vulkan/lsfg.h>
@@ -1328,14 +1331,14 @@ struct SwitchTrophyGroup {
     std::vector<SwitchTrophyEntry> trophies;
 };
 
-static const char *trophy_grade_name(int grade) {
+static const std::string &trophy_grade_name(int grade) {
     // SceNpTrophyGrade, np/trophy/context.h.
     switch (grade) {
-    case 1: return "Platinum";
-    case 2: return "Gold";
-    case 3: return "Silver";
-    case 4: return "Bronze";
-    default: return "Trophy";
+    case 1: return lang::ui(lang::str::trophy_platinum);
+    case 2: return lang::ui(lang::str::trophy_gold);
+    case 3: return lang::ui(lang::str::trophy_silver);
+    case 4: return lang::ui(lang::str::trophy_bronze);
+    default: return lang::ui(lang::str::trophy_unknown_grade);
     }
 }
 
@@ -1406,7 +1409,7 @@ static std::vector<overlay::list_row> build_trophy_group_rows(
         const int percent = group.total > 0 ? group.unlocked * 100 / group.total : 0;
         overlay::list_row row;
         row.primary = group.title;
-        row.secondary = fmt::format("{} of {} trophies", group.unlocked, group.total);
+        row.secondary = fmt::format(fmt::runtime(lang::ui(lang::str::trophy_group_progress)), group.unlocked, group.total);
         row.value = fmt::format("{}%", percent);
         row.icon_path = group.icon_path;
         rows.push_back(std::move(row));
@@ -1421,13 +1424,13 @@ static std::vector<overlay::list_row> build_trophy_rows(const SwitchTrophyGroup 
         // A hidden trophy stays hidden until it is earned, matching the Vita.
         const bool conceal = trophy.hidden && !trophy.earned;
         overlay::list_row row;
-        row.primary = conceal ? "Hidden trophy" : trophy.name;
+        row.primary = conceal ? lang::ui(lang::str::trophy_hidden) : trophy.name;
         row.secondary = conceal ? "" : trophy.detail;
         row.icon_path = trophy.earned ? trophy.icon_path : std::string();
         row.dimmed = !trophy.earned;
         row.value = trophy.earned
-            ? (trophy.timestamp ? format_unlock_time(trophy.timestamp) : std::string("Earned"))
-            : std::string(trophy_grade_name(trophy.grade));
+            ? (trophy.timestamp ? format_unlock_time(trophy.timestamp) : lang::ui(lang::str::trophy_earned_label))
+            : trophy_grade_name(trophy.grade);
         rows.push_back(std::move(row));
     }
     return rows;
@@ -1471,42 +1474,43 @@ static std::vector<const char *> supported_screen_filters(EmuEnvState &emuenv) {
 }
 
 static std::vector<overlay::list_row> build_live_setting_rows(EmuEnvState &emuenv) {
-    static constexpr std::array<const char *, 4> detail_names = {
-        "Minimum", "Low", "Medium", "Maximum"
+    static constexpr std::array<lang::str, 4> detail_names = {
+        lang::str::live_detail_minimum, lang::str::live_detail_low,
+        lang::str::live_detail_medium, lang::str::live_detail_maximum
     };
-    static constexpr std::array<const char *, 6> position_names = {
-        "Top left", "Top center", "Top right",
-        "Bottom left", "Bottom center", "Bottom right"
+    static constexpr std::array<lang::str, 6> position_names = {
+        lang::str::live_position_top_left, lang::str::live_position_top_center, lang::str::live_position_top_right,
+        lang::str::live_position_bottom_left, lang::str::live_position_bottom_center, lang::str::live_position_bottom_right
     };
 
     const auto &cc = emuenv.cfg.current_config;
     std::vector<overlay::list_row> rows(LIVE_SETTING_COUNT);
 
-    rows[LIVE_SCREEN_FILTER].primary = "Screen filter";
-    rows[LIVE_SCREEN_FILTER].value = cc.screen_filter.empty() ? "None" : cc.screen_filter;
-    rows[LIVE_VSYNC].primary = "VSync";
+    rows[LIVE_SCREEN_FILTER].primary = lang::ui(lang::str::live_screen_filter);
+    rows[LIVE_SCREEN_FILTER].value = cc.screen_filter.empty() ? lang::ui(lang::str::live_filter_none) : cc.screen_filter;
+    rows[LIVE_VSYNC].primary = lang::ui(lang::str::live_vsync);
     rows[LIVE_VSYNC].toggle = cc.v_sync;
-    rows[LIVE_STRETCH].primary = "Stretch to screen";
+    rows[LIVE_STRETCH].primary = lang::ui(lang::str::live_stretch);
     rows[LIVE_STRETCH].toggle = cc.stretch_the_display_area;
-    rows[LIVE_VBLANK_RATE].primary = "Vblank rate";
-    rows[LIVE_VBLANK_RATE].value = cc.vblank_rate > 0 ? fmt::format("{} Hz", cc.vblank_rate) : "Screen";
-    rows[LIVE_SURFACE_SYNC].primary = "Disable surface sync";
+    rows[LIVE_VBLANK_RATE].primary = lang::ui(lang::str::live_vblank_rate);
+    rows[LIVE_VBLANK_RATE].value = cc.vblank_rate > 0 ? fmt::format("{} Hz", cc.vblank_rate) : lang::ui(lang::str::live_vblank_screen);
+    rows[LIVE_SURFACE_SYNC].primary = lang::ui(lang::str::live_surface_sync);
     rows[LIVE_SURFACE_SYNC].toggle = cc.disable_surface_sync;
-    rows[LIVE_AUDIO_VOLUME].primary = "Audio volume";
+    rows[LIVE_AUDIO_VOLUME].primary = lang::ui(lang::str::live_audio_volume);
     rows[LIVE_AUDIO_VOLUME].value = fmt::format("{}%", cc.audio_volume);
-    rows[LIVE_PERF_OVERLAY].primary = "Performance overlay";
+    rows[LIVE_PERF_OVERLAY].primary = lang::ui(lang::str::live_perf_overlay);
     rows[LIVE_PERF_OVERLAY].toggle = emuenv.cfg.performance_overlay;
 
     const int detail = std::clamp(emuenv.cfg.performance_overlay_detail, 0,
         static_cast<int>(detail_names.size()) - 1);
-    rows[LIVE_PERF_DETAIL].primary = "Overlay detail";
-    rows[LIVE_PERF_DETAIL].value = detail_names[static_cast<size_t>(detail)];
+    rows[LIVE_PERF_DETAIL].primary = lang::ui(lang::str::live_perf_detail);
+    rows[LIVE_PERF_DETAIL].value = lang::ui(detail_names[static_cast<size_t>(detail)]);
     rows[LIVE_PERF_DETAIL].dimmed = !emuenv.cfg.performance_overlay;
 
     const int position = std::clamp(emuenv.cfg.performance_overlay_position, 0,
         static_cast<int>(position_names.size()) - 1);
-    rows[LIVE_PERF_POSITION].primary = "Overlay position";
-    rows[LIVE_PERF_POSITION].value = position_names[static_cast<size_t>(position)];
+    rows[LIVE_PERF_POSITION].primary = lang::ui(lang::str::live_perf_position);
+    rows[LIVE_PERF_POSITION].value = lang::ui(position_names[static_cast<size_t>(position)]);
     rows[LIVE_PERF_POSITION].dimmed = !emuenv.cfg.performance_overlay;
 
     return rows;
@@ -1599,19 +1603,20 @@ static std::vector<overlay::list_row> build_cheat_rows(EmuEnvState &emuenv, cons
     rows.reserve(file.cheats.size() + CHEAT_ROW_FIRST);
 
     overlay::list_row master_row;
-    master_row.primary = "Enable cheats";
+    master_row.primary = lang::ui(lang::str::cheats_enable);
     const bool bundled = !file.path.empty() && file.path.parent_path() == emuenv.bundled_cheat_path;
     master_row.secondary = file.header.empty() ? fs_utils::path_to_utf8(file.path.filename()) : file.header;
-    master_row.secondary += bundled ? "    Built-in database" : "    From the cheats folder on the SD card";
+    master_row.secondary += "    " + lang::ui(bundled ? lang::str::cheats_builtin : lang::str::cheats_sd_folder);
     master_row.toggle = master;
     rows.push_back(std::move(master_row));
 
     for (const auto &cheat : file.cheats) {
         overlay::list_row row;
         row.primary = cheat.name;
-        row.secondary = fmt::format("{} code line{}", cheat.lines.size(), cheat.lines.size() == 1 ? "" : "s");
+        row.secondary = fmt::format(fmt::runtime(lang::ui(cheat.lines.size() == 1 ? lang::str::cheats_code_line : lang::str::cheats_code_lines)),
+            cheat.lines.size());
         if (cheat.broken)
-            row.secondary += "    Could not be applied, see the log";
+            row.secondary += "    " + lang::ui(lang::str::cheats_broken);
         row.toggle = cheat.enabled;
         row.dimmed = !master || cheat.broken;
         rows.push_back(std::move(row));
@@ -2041,18 +2046,18 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                 };
                 const auto refresh_settings_rows = [&] {
                     if (quick_menu_overlay) {
-                        quick_menu_overlay->set_list("Settings",
+                        quick_menu_overlay->set_list(lang::ui(lang::str::quick_settings),
                             build_live_setting_rows(*emuenv), quick_menu_list_selection);
-                        quick_menu_overlay->set_list_status("This session");
+                        quick_menu_overlay->set_list_status(lang::ui(lang::str::live_this_session));
                     }
                 };
                 const auto refresh_cheat_rows = [&] {
                     cheat_view = cheat::snapshot(emuenv->cheat);
                     if (!quick_menu_overlay)
                         return;
-                    quick_menu_overlay->set_list("Cheats",
+                    quick_menu_overlay->set_list(lang::ui(lang::str::quick_cheats),
                         build_cheat_rows(*emuenv, cheat_view), quick_menu_list_selection);
-                    quick_menu_overlay->set_list_status(cheats_dirty ? "Unsaved changes" : "Saved");
+                    quick_menu_overlay->set_list_status(lang::ui(cheats_dirty ? lang::str::cheats_unsaved : lang::str::cheats_saved));
                 };
 
                 // Edge-triggered input plus a held-repeat, so a long trophy list
@@ -2108,7 +2113,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                         quick_menu_screen = QuickMenuScreen::TrophyGroups;
                         quick_menu_list_selection = trophy_group_selection;
                         if (quick_menu_overlay)
-                            quick_menu_overlay->set_list("Trophies",
+                            quick_menu_overlay->set_list(lang::ui(lang::str::quick_trophies),
                                 build_trophy_group_rows(trophy_groups), quick_menu_list_selection);
                         break;
                     default:
@@ -2179,7 +2184,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                             quick_menu_list_selection = 0;
                             quick_menu_screen = QuickMenuScreen::TrophyGroups;
                             if (quick_menu_overlay)
-                                quick_menu_overlay->set_list("Trophies",
+                                quick_menu_overlay->set_list(lang::ui(lang::str::quick_trophies),
                                     build_trophy_group_rows(trophy_groups), 0);
                             break;
                         case QUICK_MENU_CHEATS:
@@ -2213,7 +2218,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                         if (quick_menu_overlay) {
                             const auto &group = trophy_groups[static_cast<size_t>(trophy_group_selection)];
                             quick_menu_overlay->set_list(group.title, build_trophy_rows(group), 0);
-                            quick_menu_overlay->set_list_status(fmt::format("{} of {} earned", group.unlocked, group.total));
+                            quick_menu_overlay->set_list_status(fmt::format(fmt::runtime(lang::ui(lang::str::trophy_list_progress)), group.unlocked, group.total));
                         }
                         break;
 
@@ -2334,10 +2339,14 @@ int main(int argc, char *argv[]) {
     bool install_mode = false;
     bool keep_cpu_boost = false;
     std::string return_path;
+    std::string ui_language;
     for (int i = 1; i < argc; i++) {
         const std::string argument = argv[i];
         if (argument == "--install") {
             install_mode = true;
+        } else if (argument == "--ui-language" && i + 1 < argc) {
+            // The language of the launcher, for the screens of the emulator itself
+            ui_language = argv[++i];
 #ifdef __SWITCH2__
         } else if (argument == "--cpu-boost") {
             keep_cpu_boost = true;
@@ -2350,6 +2359,17 @@ int main(int argc, char *argv[]) {
         } else if (argument == "--return" && i + 1 < argc) {
             return_path = argv[++i];
         }
+    }
+
+    lang::set_ui_locale(ui_language);
+    {
+        // A page of the overlay font atlas holds 256 neighbouring code points and takes a megabyte for each
+        // font size. The syllables of a Korean text are spread over forty of them, more than the upload buffer
+        // of the renderer takes at once, so Hangul gets pages of its own: first the syllables of the Korean
+        // interface, which then needs one page, then the common ones, for the text of the games.
+        std::vector<char32_t> hangul = lang::hangul_syllables("ko");
+        hangul.insert(hangul.end(), overlay::k_common_hangul.begin(), overlay::k_common_hangul.end());
+        overlay::fontmgr::set_compact_glyphs(hangul);
     }
 
     if (!install_mode)

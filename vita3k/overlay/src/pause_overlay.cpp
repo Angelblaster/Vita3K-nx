@@ -76,37 +76,38 @@ pause_overlay::pause_overlay() {
     m_title_label.fore_color = { 0.863f, 0.863f, 0.863f, 1.f };
     m_title_label.back_color = k_transparent;
     m_title_label.set_font(default_font_name, 16);
-    m_title_label.set_text(lang::get(lang::str::emulation_paused));
+    m_title_label.set_text(lang::ui(lang::str::emulation_paused));
     m_title_label.align_text(overlay_element::center);
 
     m_subtitle_label.fore_color = k_text_dim;
     m_subtitle_label.back_color = k_transparent;
     m_subtitle_label.set_font(default_font_name, 12);
-    m_subtitle_label.set_text(lang::get(lang::str::press_ps_to_continue));
+    m_subtitle_label.set_text(lang::ui(lang::str::press_ps_to_continue));
     m_subtitle_label.align_text(overlay_element::center);
 
-    constexpr std::array<const char *, k_menu_entries> menu_text = {
-        "Resume Game",
+    // The quick menu is in the language of the launcher, not in the Vita system language
+    constexpr std::array<lang::str, k_menu_entries> menu_text = {
+        lang::str::quick_resume,
 #ifdef __SWITCH2__
-        "CPU Boost",
+        lang::str::quick_cpu_boost,
 #endif
-        "Frame generation",
-        "Virtual mouse",
+        lang::str::quick_frame_generation,
+        lang::str::quick_virtual_mouse,
 #ifdef __SWITCH2__
-        "GameShare player",
+        lang::str::quick_gameshare_player,
 #endif
-        "Trophies",
-        "Cheats",
-        "Settings",
-        "Return to launcher",
-        "Exit emulator",
+        lang::str::quick_trophies,
+        lang::str::quick_cheats,
+        lang::str::quick_settings,
+        lang::str::quick_return_to_launcher,
+        lang::str::quick_exit_emulator,
     };
     for (size_t i = 0; i < m_menu_slots.size(); ++i) {
         auto &entry = m_menu_slots[i];
         entry.name.fore_color = k_text;
         entry.name.back_color = k_transparent;
         entry.name.set_font(default_font_name, 14);
-        entry.name.set_text(menu_text[i]);
+        entry.name.set_text(lang::ui(menu_text[i]));
         entry.value.fore_color = k_text_dim;
         entry.value.back_color = k_transparent;
         entry.value.set_font(default_font_name, 12);
@@ -373,14 +374,16 @@ void pause_overlay::update_frame_generation(bool available, bool enabled) {
     auto &entry = m_menu_slots[QUICK_MENU_FRAME_GEN];
     entry.toggle = available ? std::optional{ enabled } : std::nullopt;
     entry.name.fore_color = available ? k_text : k_text_disabled;
-    entry.value.set_text(available ? "" : "Unavailable");
+    entry.value.set_text(available ? std::string() : lang::ui(lang::str::quick_unavailable));
 }
 
 void pause_overlay::update_virtual_mouse(int mode) {
     auto &entry = m_menu_slots[QUICK_MENU_VIRTUAL_MOUSE];
     entry.toggle = mode != 0;
 #ifdef __SWITCH2__
-    entry.value.set_text(mode == 2 ? "Joy-Con mouse" : mode == 1 ? "Joystick" : "");
+    entry.value.set_text(mode == 2 ? lang::ui(lang::str::quick_joycon_mouse)
+            : mode == 1 ? lang::ui(lang::str::quick_joystick)
+                        : std::string());
 #endif
 }
 
@@ -393,12 +396,12 @@ void pause_overlay::set_switch_menu(bool enabled, int selected,
         m_list_rows.clear();
         m_selected = std::clamp(selected, 0, k_menu_entries - 1);
         if (m_switch_menu) {
-            m_title_label.set_text("Vita3K quick menu");
+            m_title_label.set_text(lang::ui(lang::str::quick_menu_title));
             update_frame_generation(lsfg_available, lsfg_enabled);
             update_virtual_mouse(virtual_mouse);
         } else {
-            m_title_label.set_text(lang::get(lang::str::emulation_paused));
-            m_subtitle_label.set_text(lang::get(lang::str::press_ps_to_continue));
+            m_title_label.set_text(lang::ui(lang::str::emulation_paused));
+            m_subtitle_label.set_text(lang::ui(lang::str::press_ps_to_continue));
         }
         layout();
         refresh_elements();
@@ -438,7 +441,8 @@ void pause_overlay::set_switch_menu_gameshare(bool active, bool guest_only) {
         auto &entry = m_menu_slots[QUICK_MENU_GAMESHARE];
         entry.name.fore_color = active ? k_text : k_text_disabled;
         entry.name.refresh();
-        entry.value.set_text(active ? (guest_only ? "Guest only" : "Shared") : "");
+        entry.value.set_text(!active ? std::string()
+                : lang::ui(guest_only ? lang::str::quick_guest_only : lang::str::quick_shared));
         layout();
         entry.value.refresh();
     }
@@ -499,7 +503,7 @@ void pause_overlay::set_list(const std::string &title, std::vector<list_row> row
         m_list_top = top;
         clamp_list_scroll();
         m_title_label.set_text(title);
-        m_list_empty_label.set_text("Nothing to show here");
+        m_list_empty_label.set_text(lang::ui(lang::str::quick_list_empty));
         // A screen that wants a status sets it after this call.
         m_list_status_text.clear();
         m_list_status.set_text("");
@@ -555,7 +559,7 @@ void pause_overlay::close_list() {
             slot.icon.clear_image();
             slot.icon_bound = false;
         }
-        m_title_label.set_text("Vita3K quick menu");
+        m_title_label.set_text(lang::ui(lang::str::quick_menu_title));
         layout();
         refresh_elements();
     }
