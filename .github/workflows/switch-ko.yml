@@ -308,7 +308,7 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config git ca-certificates curl \
-            python3 python3-mako bison flex perl zip unzip xz-utils ccache
+            python3 python3-pip python3-mako bison flex perl zip unzip xz-utils ccache
           cmake --version | sed -n '1p'
 
       - name: 저장소 체크아웃
@@ -319,8 +319,10 @@ jobs:
         run: |
           git config --global --add safe.directory '*'
           # 코어 빌드에 들어가는 경로들의 git 트리 해시. 서브모듈 커밋도 external 트리에 포함된다.
+          # tools 에서는 언어 카탈로그 생성기만 코어 빌드에 쓰인다.
           trees="$(git rev-parse HEAD:vita3k HEAD:external HEAD:cmake HEAD:i18n HEAD:patches \
-            HEAD:tools HEAD:data HEAD:scripts HEAD:CMakeLists.txt HEAD:.gitmodules | tr '\n' ' ')"
+            HEAD:tools/i18n/generate_lang_catalog.py HEAD:data HEAD:scripts HEAD:CMakeLists.txt \
+            HEAD:.gitmodules | tr '\n' ' ')"
           key="$(printf '%s %s' "$trees" "$MESA_COMMIT" | sha256sum | cut -c1-32)"
           echo "key=$key" >> "$GITHUB_OUTPUT"
           echo "코어 지문: $key"
@@ -405,12 +407,30 @@ jobs:
 
       - name: 컴파일 캐시 복원
         if: steps.core-cache.outputs.cache-hit != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: ccache-core-${{ env.CORE_CACHE }}-${{ github.run_id }}
+          key: ccache-core-${{ env.CORE_CACHE }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ccache-core-${{ env.CORE_CACHE }}-
+
+      - name: Python 3.12 준비
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          # 언어 카탈로그 생성기(tools/i18n/generate_lang_catalog.py)는 Python 3.12 문법을 쓰는데
+          # 컨테이너의 Python 은 3.11 이다. 생성기에만 쓸 3.12 를 따로 받는다.
+          if python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 12))'; then
+            catalog_python="$(command -v python3)"
+          else
+            pip3 install --break-system-packages --no-cache-dir uv
+            uv python install 3.12
+            catalog_python="$(uv python find 3.12)"
+          fi
+          "$catalog_python" --version
+          "$catalog_python" -c 'import ast, sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' \
+            tools/i18n/generate_lang_catalog.py
+          echo "CATALOG_PYTHON=$catalog_python" >> "$GITHUB_ENV"
 
       - name: 구성
         if: steps.core-cache.outputs.cache-hit != 'true'
@@ -424,6 +444,7 @@ jobs:
           cmake -S . -B build-switch -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
             -DCMAKE_BUILD_TYPE=Release \
+            -DPython3_EXECUTABLE="$CATALOG_PYTHON" \
             -DSWITCH_VULKAN_SDK="$sdk" \
             -DSWITCH_OPENSSL_DIR="$GITHUB_WORKSPACE/build-switch-deps/openssl-4.0.1"
 
@@ -440,6 +461,15 @@ jobs:
           mkdir -p core-out
           cp build-switch/Vita3K.nro core-out/Vita3K.nro
           sha256sum core-out/Vita3K.nro
+
+      - name: 컴파일 캐시 저장
+        # 빌드가 중간에 실패해도 그때까지 컴파일한 것은 다음 실행에서 다시 쓴다.
+        if: always() && steps.core-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-core-${{ env.CORE_CACHE }}-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: 코어 업로드
         uses: actions/upload-artifact@v4
