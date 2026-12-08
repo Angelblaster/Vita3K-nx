@@ -9,10 +9,14 @@ It fails when
   - a Korean text is too long for the help card, which shows seven lines and drops the rest.
 
 Run it from anywhere:  python3 tools/i18n/check_launcher_ko.py
+
+With --dump-pairs FILE it also writes the pairs it read, for tests/test_launcher_table.cpp, which compares them
+with the table as the compiler sees it.
 """
 import json
 import pathlib
 import re
+import struct
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -197,6 +201,15 @@ def main():
         if lines > HELP_LINES:
             problems.append(f'{where}: the Korean for {shown} needs about {lines} lines, the help card shows '
                             f'{HELP_LINES}')
+
+    if '--dump-pairs' in sys.argv:
+        # the number of pairs, then for each the message and its Korean, each as a length and UTF-8 bytes
+        with open(sys.argv[sys.argv.index('--dump-pairs') + 1], 'wb') as out:
+            out.write(struct.pack('<I', len(korean_rows)))
+            for strings, _ in korean_rows:
+                for value in strings[:2]:
+                    data = value.encode('utf-8')
+                    out.write(struct.pack('<I', len(data)) + data)
 
     if problems:
         print('\n'.join(problems))

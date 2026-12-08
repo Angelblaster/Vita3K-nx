@@ -1,8 +1,9 @@
 name: 한국어판 빌드 (Vita3K.nro)
 
 # 닌텐도 스위치용 Vita3K.nro(런처 + 에뮬레이터 코어)를 빌드한다.
-#   1. Mesa SDK   원작자가 고정한 Mesa 리비전을 빌드해 캐시에 보관한다. (처음 한 번만, 약 1시간)
-#   2. 코어       에뮬레이터 본체. 코어 쪽 소스가 바뀌지 않았으면 캐시에서 꺼내 쓴다.
+#   0. 번역 검사  번역표와 소스를 대조하고, 글꼴·설치 화면 코드를 PC 에서 시험한다. (약 1분)
+#   1. Mesa SDK   원작자가 고정한 Mesa 리비전을 빌드해 캐시에 보관한다. (처음 한 번만, 약 10분)
+#   2. 코어       에뮬레이터 본체. 코어 쪽 소스가 바뀌지 않았으면 캐시에서 꺼내 쓴다. (약 20분)
 #   3. 런처       코어를 품은 최종 Vita3K.nro.
 
 on:
@@ -15,7 +16,7 @@ on:
 permissions:
   contents: read
 
-# 진행 중인 빌드는 끊지 않는다. Mesa SDK 빌드가 중간에 취소되면 한 시간이 그대로 날아간다.
+# 진행 중인 빌드는 끊지 않는다. Mesa SDK 나 코어 빌드가 중간에 취소되면 그때까지 쓴 시간이 그대로 날아간다.
 concurrency:
   group: switch-ko-${{ github.ref }}
   cancel-in-progress: false
@@ -34,6 +35,27 @@ env:
   TZ: UTC
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # 0단계: 번역 검사와 호스트 테스트 (tools/i18n/tests/run.sh)
+  # ---------------------------------------------------------------------------
+  checks:
+    name: 번역 검사
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+
+      - name: 도구와 글꼴 준비
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ fonts-dejavu-core fonts-noto-cjk
+          git submodule update --init --depth 1 external/stb
+          python3 --version
+
+      - name: 검사와 테스트
+        run: bash tools/i18n/tests/run.sh
+
   # ---------------------------------------------------------------------------
   # 1단계: Mesa 통합 SDK (EGL + OpenGL + Zink + NVK)
   # ---------------------------------------------------------------------------
@@ -494,7 +516,7 @@ jobs:
   # ---------------------------------------------------------------------------
   launcher:
     name: 런처
-    needs: core
+    needs: [core, checks]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     container:
@@ -512,12 +534,8 @@ jobs:
       - name: 저장소 체크아웃
         uses: actions/checkout@v4
 
-      - name: 번역표 검사
-        run: |
-          git config --global --add safe.directory '*'
-          if [ -f tools/i18n/check_launcher_ko.py ]; then
-            python3 tools/i18n/check_launcher_ko.py
-          fi
+      - name: 저장소 신뢰 설정
+        run: git config --global --add safe.directory '*'
 
       - name: Mesa SDK 복원
         uses: actions/cache/restore@v4
@@ -588,9 +606,8 @@ jobs:
         run: |
           version="$(sed -n 's/^VITA3K_NX_VERSION *:= *//p' switch-launcher/version.mk)"
           echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
-          if [ -f tools/i18n/verify_nro.py ]; then
-            python3 tools/i18n/verify_nro.py switch-launcher/Vita3K.nro switch-launcher/romfs/emu/Vita3K.nro
-          fi
+          # 만들어진 파일에 소스의 한국어 문구가 모두 들어 있는지 확인한다.
+          python3 tools/i18n/verify_nro.py switch-launcher/Vita3K.nro switch-launcher/romfs/emu/Vita3K.nro
           mkdir -p out/switch/vita3k
           cp switch-launcher/Vita3K.nro out/switch/vita3k/Vita3K.nro
           {
