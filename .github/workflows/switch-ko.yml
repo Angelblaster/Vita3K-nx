@@ -1,0 +1,581 @@
+name: 한국어판 빌드 (Vita3K.nro)
+
+# 닌텐도 스위치용 Vita3K.nro(런처 + 에뮬레이터 코어)를 빌드한다.
+#   1. Mesa SDK   원작자가 고정한 Mesa 리비전을 빌드해 캐시에 보관한다. (처음 한 번만, 약 1시간)
+#   2. 코어       에뮬레이터 본체. 코어 쪽 소스가 바뀌지 않았으면 캐시에서 꺼내 쓴다.
+#   3. 런처       코어를 품은 최종 Vita3K.nro.
+
+on:
+  push:
+    branches: [master, korean]
+    paths-ignore:
+      - '**.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 진행 중인 빌드는 끊지 않는다. Mesa SDK 빌드가 중간에 취소되면 한 시간이 그대로 날아간다.
+concurrency:
+  group: switch-ko-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # scripts/prepare-switch-vulkan-sdk.sh 의 SDK_REVISION 과 같은 커밋.
+  # (원작자의 Mesa 저장소는 비공개지만 같은 포크 네트워크의 공개 저장소에서 커밋을 받을 수 있다.)
+  MESA_REPO: danfromtico/mesa-switch
+  MESA_COMMIT: efaf009f454e35fc6bcf4357e52455e30bfc3356
+  MESA_CACHE: v1
+  OPENSSL_CACHE: v1
+  CORE_CACHE: v1
+  DEVKITPRO: /opt/devkitpro
+  DEVKITA64: /opt/devkitpro/devkitA64
+  LC_ALL: C.UTF-8
+  TZ: UTC
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1단계: Mesa 통합 SDK (EGL + OpenGL + Zink + NVK)
+  # ---------------------------------------------------------------------------
+  mesa-sdk:
+    name: Mesa SDK
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    container:
+      image: devkitpro/devkita64:latest
+      options: --user root
+    env:
+      MESA_SWITCH_RUST_TARGET: aarch64-unknown-linux-gnu
+      RUST_TOOLCHAIN: nightly
+      SPIRV_TAG: vulkan-sdk-1.3.290.0
+      SPIRV_PREFIX: /opt/spirv-tools
+      CARGO_HOME: /root/.cargo
+      RUSTUP_HOME: /root/.rustup
+    steps:
+      - name: SDK 캐시 확인
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: mesa-sdk-stage
+          key: mesa-sdk-${{ env.MESA_COMMIT }}-${{ env.MESA_CACHE }}
+
+      - name: 호스트 빌드 도구 설치
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            flex bison curl ca-certificates git xz-utils \
+            clang libclang-dev \
+            llvm-15-dev libclang-15-dev libclang-common-15-dev \
+            libclc-15-dev libllvmspirvlib-15-dev \
+            python3-pip python3-setuptools python3-wheel
+          pip3 install --break-system-packages --no-cache-dir meson mako pyyaml packaging
+
+      - name: Mesa 소스 받기
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git init mesa
+          cd mesa
+          git remote add origin "https://github.com/${MESA_REPO}.git"
+          git fetch --depth 1 origin "$MESA_COMMIT"
+          git checkout --detach FETCH_HEAD
+          git config --global --add safe.directory "$PWD"
+          git log -1 --format='Mesa 커밋: %H (%ad) %s'
+          cat VERSION
+          # 이 리비전은 libvulkan.a 를 합칠 때 빌드 머신의 ar 를 부른다. 컨테이너의 데비안 ar 는
+          # Rust 객체를 색인에 넣지 못하므로(이후 원본 저장소에서도 고쳐진 문제) 크로스 ar 를 쓰게 한다.
+          if grep -q "'--ar', 'ar'," src/nouveau/vulkan/meson.build; then
+            sed -i "s|'--ar', 'ar',|'--ar', '${DEVKITA64}/bin/aarch64-none-elf-gcc-ar',|" \
+              src/nouveau/vulkan/meson.build
+          fi
+          grep -n "'--ar'" src/nouveau/vulkan/meson.build
+
+      - name: 스위치 포트 라이브러리 확인
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          if dkp-pacman -Q switch-mesa >/dev/null 2>&1; then
+            dkp-pacman -Rdd --noconfirm switch-mesa
+          fi
+          dkp-pacman -Sy --noconfirm --needed \
+            switch-pkg-config switch-zlib switch-libzstd switch-libexpat switch-libdrm_nouveau \
+            || echo "::warning::devkitPro 패키지 서버 동기화 실패 - 이미지에 포함된 라이브러리로 진행"
+          "$DEVKITA64/bin/aarch64-none-elf-gcc" --version | sed -n '1p'
+          dkp-pacman -Q devkitA64 libnx 2>/dev/null || true
+
+      - name: SPIRV-Tools 빌드
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$SPIRV_TAG" \
+            https://github.com/KhronosGroup/SPIRV-Tools.git /tmp/SPIRV-Tools
+          git clone --depth 1 --branch "$SPIRV_TAG" \
+            https://github.com/KhronosGroup/SPIRV-Headers.git \
+            /tmp/SPIRV-Tools/external/spirv-headers
+          cmake -S /tmp/SPIRV-Tools -B /tmp/SPIRV-Tools/build -G Ninja \
+            -DCMAKE_INSTALL_PREFIX="$SPIRV_PREFIX" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSPIRV_SKIP_TESTS=ON
+          cmake --build /tmp/SPIRV-Tools/build
+          cmake --install /tmp/SPIRV-Tools/build
+          rm -rf /tmp/SPIRV-Tools
+
+      - name: Rust nightly, bindgen, cbindgen 설치
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --default-toolchain "$RUST_TOOLCHAIN" --profile minimal
+          . "$CARGO_HOME/env"
+          rustup component add rust-src
+          rustup target add "$MESA_SWITCH_RUST_TARGET"
+          cargo install bindgen-cli cbindgen
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          rustc --version
+
+      - name: 크로스 컴파일 래퍼 설치
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: mesa
+        run: |
+          mkdir -p /usr/local/libexec
+          install -m 755 bindgen-switch-wrapper.sh /usr/local/libexec/bindgen
+          install -m 755 rustc-switch-wrapper.sh /usr/local/libexec/rustc
+          install -m 644 bindgen-atomic-shim.h /usr/local/libexec/bindgen-atomic-shim.h
+          inc="$DEVKITPRO/portlibs/switch/include"
+          if ! grep -q 'struct nouveau_list' "$inc/nouveau.h"; then
+            dkp-pacman -S --noconfirm switch-libdrm_nouveau
+          fi
+          install -m 644 src/nouveau/headers/nv_device_info.h "$inc/"
+
+      - name: LLVM 15 고정 및 OpenCL 헤더 확인
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          llvm_config=/usr/bin/llvm-config-15
+          libdir="$("$llvm_config" --libdir)"
+          version="$("$llvm_config" --version)"
+          major="${version%%.*}"
+          res="$libdir/clang/$version/include"
+          if [ ! -d "$res" ]; then
+            res="$libdir/clang/$major/include"
+          fi
+          if [ ! -f "$res/opencl-c-base.h" ]; then
+            echo "opencl-c-base.h not found for LLVM $version." >&2
+            ls -l "$libdir/clang" >&2 || true
+            exit 1
+          fi
+          if [ ! -e "$libdir/clang/$version" ]; then
+            ln -sfn "$major" "$libdir/clang/$version"
+          fi
+          if [ ! -e "$libdir/clang/$major" ]; then
+            ln -sfn "$version" "$libdir/clang/$major"
+          fi
+          printf "[binaries]\nllvm-config = '%s'\n" "$llvm_config" > "$GITHUB_WORKSPACE/llvm-native.txt"
+          cat "$GITHUB_WORKSPACE/llvm-native.txt"
+
+      - name: Rust std 용 POSIX 스텁 준비
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          lib="$DEVKITPRO/portlibs/switch/lib"
+          if [ ! -f "$lib/libdl.a" ]; then
+            tmp="$(mktemp -d)"
+            echo 'void __mesa_switch_stub_lib(void) {}' > "$tmp/stub_posix.c"
+            "$DEVKITA64/bin/aarch64-none-elf-gcc" -c "$tmp/stub_posix.c" -o "$tmp/stub_posix.o"
+            for l in dl rt util; do
+              "$DEVKITA64/bin/aarch64-none-elf-ar" rcs "$lib/lib${l}.a" "$tmp/stub_posix.o"
+            done
+            rm -rf "$tmp"
+          fi
+
+      - name: 호스트 도구 빌드 (mesa_clc, vtn_bindgen2)
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: mesa
+        env:
+          PKG_CONFIG_PATH: /opt/spirv-tools/lib/pkgconfig
+          CMAKE_PREFIX_PATH: /opt/spirv-tools
+        run: |
+          meson setup builddir-native \
+            --native-file "$GITHUB_WORKSPACE/llvm-native.txt" \
+            --buildtype=release \
+            -Dvulkan-drivers= \
+            -Dgallium-drivers= \
+            -Dshader-cache=enabled \
+            -Dplatforms= \
+            -Dglx=disabled \
+            -Degl=disabled \
+            -Dopengl=false \
+            -Dgles1=disabled \
+            -Dgles2=disabled \
+            -Dtools=[] \
+            -Dllvm=enabled \
+            -Dmesa-clc=enabled \
+            -Dmesa-clc-bundle-headers=enabled \
+            -Dprecomp-compiler=enabled \
+            -Dinstall-mesa-clc=true
+          ninja -C builddir-native \
+            src/compiler/clc/mesa_clc \
+            src/compiler/spirv/vtn_bindgen2
+          echo "$PWD/builddir-native/src/compiler/clc" >> "$GITHUB_PATH"
+          echo "$PWD/builddir-native/src/compiler/spirv" >> "$GITHUB_PATH"
+
+      # 옵션은 원본 build-unified.sh 와 같다.
+      - name: Mesa 크로스 빌드
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: mesa
+        run: |
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          export ZERO_AR_DATE=1
+          meson setup builddir-switch \
+            --cross-file switch_cross_file.txt \
+            --default-library=static \
+            --prefix=/opt/devkitpro/portlibs/switch \
+            --libdir=lib \
+            --buildtype=release \
+            -Doptimization=2 \
+            -Db_lto=false \
+            -Db_ndebug=true \
+            -Dvulkan-drivers=nouveau \
+            -Dgallium-drivers=nouveau,zink \
+            -Dgallium-rusticl=false \
+            -Dplatforms=switch \
+            -Degl-native-platform=switch \
+            -Dglx=disabled \
+            -Degl=enabled \
+            -Dopengl=true \
+            -Dgles1=enabled \
+            -Dgles2=enabled \
+            -Dvideo-codecs= \
+            -Dshader-cache=enabled \
+            -Dxmlconfig=enabled \
+            -Dexpat=enabled \
+            -Dtools=[] \
+            -Dllvm=disabled \
+            -Dshared-glapi=disabled \
+            -Dshared-llvm=disabled \
+            -Dmesa-clc=system \
+            -Dprecomp-compiler=system \
+            -Dcpp_rtti=false \
+            -Dbuild-tests=false
+          ninja -C builddir-switch
+
+      - name: SDK 스테이징
+        if: steps.cache.outputs.cache-hit != 'true'
+        working-directory: mesa
+        run: |
+          rm -rf "$GITHUB_WORKSPACE/mesa-sdk-stage"
+          meson install -C builddir-switch --destdir "$GITHUB_WORKSPACE/mesa-sdk-stage"
+          sdk="$GITHUB_WORKSPACE/mesa-sdk-stage/opt/devkitpro/portlibs/switch"
+          for pc in "$sdk"/lib/pkgconfig/*.pc; do
+            sed -i 's|^prefix=.*|prefix=${pcfiledir}/../..|' "$pc"
+          done
+          mkdir -p "$sdk/share/mesa-switch"
+          git rev-parse HEAD > "$sdk/share/mesa-switch/revision"
+          for f in lib/libEGL.a lib/libGL.a lib/libGLESv2.a lib/libglapi.a lib/libvulkan.a \
+                   lib/pkgconfig/egl.pc lib/pkgconfig/vulkan.pc \
+                   lib/cmake/OpenGL/OpenGLConfig.cmake \
+                   include/EGL/egl.h include/GL/gl.h include/GLES2/gl2.h include/vulkan/vulkan.h; do
+            test -f "$sdk/$f" || { echo "SDK 에 $f 가 없습니다" >&2; exit 1; }
+          done
+          ls -l "$sdk/lib"
+          cat "$sdk/lib/pkgconfig/egl.pc" "$sdk/lib/pkgconfig/vulkan.pc"
+          # Rust 객체까지 색인에 들어갔는지 확인한다.
+          "$DEVKITA64/bin/aarch64-none-elf-nm" -s "$sdk/lib/libvulkan.a" 2>/dev/null \
+            | grep -c "nak_" || true
+          du -sh "$GITHUB_WORKSPACE/mesa-sdk-stage"
+
+      - name: Meson 로그 업로드
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mesa-meson-logs
+          path: |
+            mesa/builddir-native/meson-logs/
+            mesa/builddir-switch/meson-logs/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 2단계: 에뮬레이터 코어 (build-switch/Vita3K.nro)
+  # ---------------------------------------------------------------------------
+  core:
+    name: 코어
+    needs: mesa-sdk
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    container:
+      image: devkitpro/devkita64:latest
+      options: --user root
+    steps:
+      - name: 빌드 도구 설치
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config git ca-certificates curl \
+            python3 python3-mako bison flex perl zip unzip xz-utils ccache
+          cmake --version | sed -n '1p'
+
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+
+      - name: 코어 소스 지문 계산
+        id: fingerprint
+        run: |
+          git config --global --add safe.directory '*'
+          # 코어 빌드에 들어가는 경로들의 git 트리 해시. 서브모듈 커밋도 external 트리에 포함된다.
+          trees="$(git rev-parse HEAD:vita3k HEAD:external HEAD:cmake HEAD:i18n HEAD:patches \
+            HEAD:tools HEAD:data HEAD:scripts HEAD:CMakeLists.txt HEAD:.gitmodules | tr '\n' ' ')"
+          key="$(printf '%s %s' "$trees" "$MESA_COMMIT" | sha256sum | cut -c1-32)"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "코어 지문: $key"
+
+      - name: 코어 캐시 확인
+        id: core-cache
+        uses: actions/cache@v4
+        with:
+          path: core-out
+          key: core-${{ env.CORE_CACHE }}-${{ steps.fingerprint.outputs.key }}
+
+      - name: 서브모듈 받기
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        run: |
+          git submodule update --init --recursive --depth 1 --jobs 8
+          bash scripts/apply-switch-submodule-patches.sh
+
+      - name: 스위치 포트 라이브러리 확인
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        run: |
+          # 필요한 포트 라이브러리는 devkitpro/devkita64 이미지에 들어 있다. 패키지 서버가
+          # GitHub 러너의 요청을 거부(403)하는 일이 잦으므로 빠진 것이 있을 때만 받아 온다.
+          lib="$DEVKITPRO/portlibs/switch/lib"
+          # 이미지에 든 기본 Mesa(switch-mesa)는 지운다. 헤더와 라이브러리는 전부 위에서 빌드한 SDK 것을 쓴다.
+          if dkp-pacman -Q switch-mesa >/dev/null 2>&1; then
+            dkp-pacman -Rdd --noconfirm switch-mesa
+          fi
+          need=""
+          test -f "$DEVKITPRO/cmake/Switch.cmake" || need="$need switch-cmake"
+          for pair in libavformat.a:switch-ffmpeg libavcodec.a:switch-ffmpeg libdav1d.a:switch-dav1d \
+                      libbz2.a:switch-bzip2 libz.a:switch-zlib libcurl.a:switch-curl \
+                      libexpat.a:switch-libexpat libzstd.a:switch-libzstd \
+                      libdrm_nouveau.a:switch-libdrm_nouveau; do
+            test -f "$lib/${pair%%:*}" || need="$need ${pair##*:}"
+          done
+          if [ -n "$need" ]; then
+            echo "설치할 패키지:$need"
+            for attempt in 1 2 3; do
+              dkp-pacman -Sy --noconfirm --needed $need && break
+              echo "::warning::dkp-pacman 실패 ($attempt/3)"; sleep 20
+            done
+          fi
+          for f in libavformat.a libavcodec.a libavfilter.a libswscale.a libswresample.a libavutil.a \
+                   libdav1d.a libbz2.a libz.a libcurl.a libexpat.a libzstd.a libdrm_nouveau.a; do
+            test -f "$lib/$f" || { echo "필수 라이브러리 $f 가 없습니다" >&2; exit 1; }
+          done
+          test -f "$DEVKITPRO/cmake/Switch.cmake" || { echo "devkitPro CMake 툴체인 파일이 없습니다" >&2; exit 1; }
+          "$DEVKITA64/bin/aarch64-none-elf-gcc" --version | sed -n '1p'
+          dkp-pacman -Q devkitA64 libnx switch-ffmpeg 2>/dev/null || true
+          # devkitPro 에는 libelf 패키지가 없다. 여기서 쓰는 Mesa 는 libelf 없이 빌드되어 그 심볼을
+          # 쓰지 않으므로, 링크 목록의 자리만 채우는 빈 아카이브를 둔다.
+          if [ ! -f "$lib/libelf.a" ]; then
+            tmp="$(mktemp -d)"
+            echo 'void __vita3k_ko_libelf_stub(void) {}' > "$tmp/stub.c"
+            "$DEVKITA64/bin/aarch64-none-elf-gcc" -c "$tmp/stub.c" -o "$tmp/stub.o"
+            "$DEVKITA64/bin/aarch64-none-elf-ar" rcs "$lib/libelf.a" "$tmp/stub.o"
+            rm -rf "$tmp"
+          fi
+
+      - name: Mesa SDK 복원
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: mesa-sdk-stage
+          key: mesa-sdk-${{ env.MESA_COMMIT }}-${{ env.MESA_CACHE }}
+          fail-on-cache-miss: true
+
+      - name: OpenSSL 캐시 확인
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        id: openssl-cache
+        uses: actions/cache@v4
+        with:
+          path: build-switch-deps/openssl-4.0.1
+          key: openssl-4.0.1-${{ env.OPENSSL_CACHE }}-${{ hashFiles('scripts/prepare-switch-openssl.sh', 'cmake/switch/openssl-armcap.patch', 'cmake/switch/openssl-compat/**') }}
+
+      - name: OpenSSL 빌드
+        if: steps.core-cache.outputs.cache-hit != 'true' && steps.openssl-cache.outputs.cache-hit != 'true'
+        run: |
+          bash scripts/prepare-switch-openssl.sh --build-root "$GITHUB_WORKSPACE/build-switch-deps"
+          # 캐시에는 결과물만 남긴다.
+          find build-switch-deps/openssl-4.0.1 -name '*.o' -delete
+
+      - name: 컴파일 캐시 복원
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-core-${{ env.CORE_CACHE }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-core-${{ env.CORE_CACHE }}-
+
+      - name: 구성
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        run: |
+          export PATH="$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH"
+          export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" CCACHE_MAXSIZE=2G CCACHE_COMPILERCHECK=content
+          mkdir -p build-switch/tmp
+          export TMPDIR="$GITHUB_WORKSPACE/build-switch/tmp"
+          bash scripts/prepare-switch-openssl.sh --check --build-root "$GITHUB_WORKSPACE/build-switch-deps"
+          sdk="$GITHUB_WORKSPACE/mesa-sdk-stage/opt/devkitpro/portlibs/switch"
+          cmake -S . -B build-switch -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$DEVKITPRO/cmake/Switch.cmake" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DSWITCH_VULKAN_SDK="$sdk" \
+            -DSWITCH_OPENSSL_DIR="$GITHUB_WORKSPACE/build-switch-deps/openssl-4.0.1"
+
+      - name: 빌드
+        if: steps.core-cache.outputs.cache-hit != 'true'
+        run: |
+          export PATH="$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH"
+          export CCACHE_DIR="$GITHUB_WORKSPACE/.ccache" CCACHE_MAXSIZE=2G CCACHE_COMPILERCHECK=content
+          export TMPDIR="$GITHUB_WORKSPACE/build-switch/tmp"
+          ccache -z || true
+          cmake --build build-switch --target vita3k_nro --parallel "$(nproc)"
+          ccache -s || true
+          ls -l build-switch/*.nro
+          mkdir -p core-out
+          cp build-switch/Vita3K.nro core-out/Vita3K.nro
+          sha256sum core-out/Vita3K.nro
+
+      - name: 코어 업로드
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-nro
+          path: core-out/Vita3K.nro
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: 실패 시 로그 업로드
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-build-logs
+          path: |
+            build-switch/CMakeFiles/CMakeConfigureLog.yaml
+            build-switch/.ninja_log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # 3단계: 런처 (최종 Vita3K.nro)
+  # ---------------------------------------------------------------------------
+  launcher:
+    name: 런처
+    needs: core
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container:
+      image: devkitpro/devkita64:latest
+      options: --user root
+    steps:
+      - name: 빌드 도구 설치
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config git ca-certificates curl \
+            python3 zip unzip xz-utils
+          cmake --version | sed -n '1p'
+
+      - name: 저장소 체크아웃
+        uses: actions/checkout@v4
+
+      - name: 번역표 검사
+        run: |
+          git config --global --add safe.directory '*'
+          if [ -f tools/i18n/check_launcher_ko.py ]; then
+            python3 tools/i18n/check_launcher_ko.py
+          fi
+
+      - name: Mesa SDK 복원
+        uses: actions/cache/restore@v4
+        with:
+          path: mesa-sdk-stage
+          key: mesa-sdk-${{ env.MESA_COMMIT }}-${{ env.MESA_CACHE }}
+          fail-on-cache-miss: true
+
+      - name: 코어 내려받기
+        uses: actions/download-artifact@v4
+        with:
+          name: core-nro
+          path: switch-launcher/romfs/emu
+
+      - name: 스위치 포트 라이브러리 확인
+        run: |
+          lib="$DEVKITPRO/portlibs/switch/lib"
+          if dkp-pacman -Q switch-mesa >/dev/null 2>&1; then
+            dkp-pacman -Rdd --noconfirm switch-mesa
+          fi
+          need=""
+          test -f "$DEVKITPRO/cmake/Switch.cmake" || need="$need switch-cmake"
+          for pair in libSDL2.a:switch-sdl2 libSDL2_ttf.a:switch-sdl2_ttf libSDL2_image.a:switch-sdl2_image \
+                      libcurl.a:switch-curl libturbojpeg.a:switch-libjpeg-turbo libntfs-3g.a:switch-ntfs-3g \
+                      libfreetype.a:switch-freetype libharfbuzz.a:switch-harfbuzz libwebp.a:switch-libwebp \
+                      libpng.a:switch-libpng libexpat.a:switch-libexpat libzstd.a:switch-libzstd; do
+            test -f "$lib/${pair%%:*}" || need="$need ${pair##*:}"
+          done
+          if [ -n "$need" ]; then
+            echo "설치할 패키지:$need"
+            for attempt in 1 2 3; do
+              dkp-pacman -Sy --noconfirm --needed $need && break
+              echo "::warning::dkp-pacman 실패 ($attempt/3)"; sleep 20
+            done
+          fi
+          for f in libSDL2.a libSDL2_ttf.a libSDL2_image.a libcurl.a libturbojpeg.a libntfs-3g.a; do
+            test -f "$lib/$f" || { echo "필수 라이브러리 $f 가 없습니다" >&2; exit 1; }
+          done
+          dkp-pacman -Q devkitA64 libnx switch-sdl2 switch-sdl2_ttf switch-tools 2>/dev/null || true
+          # Mesa SDK 의 egl.pc 는 vulkan.pc 를, vulkan.pc 는 libelf 를 요구한다. devkitPro 에는 libelf 가
+          # 없고 여기서 쓰는 Mesa 도 그 심볼을 쓰지 않으므로 자리만 채운다.
+          if [ ! -f "$lib/libelf.a" ]; then
+            tmp="$(mktemp -d)"
+            echo 'void __vita3k_ko_libelf_stub(void) {}' > "$tmp/stub.c"
+            "$DEVKITA64/bin/aarch64-none-elf-gcc" -c "$tmp/stub.c" -o "$tmp/stub.o"
+            "$DEVKITA64/bin/aarch64-none-elf-ar" rcs "$lib/libelf.a" "$tmp/stub.o"
+            rm -rf "$tmp"
+          fi
+          if [ ! -f "$lib/pkgconfig/libelf.pc" ]; then
+            printf '%s\n' \
+              'prefix=/opt/devkitpro/portlibs/switch' \
+              'libdir=${prefix}/lib' \
+              'Name: libelf' \
+              'Description: placeholder for the Mesa SDK link line' \
+              'Version: 0.0' \
+              'Libs: -L${libdir} -lelf' > "$lib/pkgconfig/libelf.pc"
+          fi
+
+      - name: 런처 빌드
+        run: |
+          export PATH="$DEVKITPRO/tools/bin:$DEVKITA64/bin:$PATH"
+          sdk="$GITHUB_WORKSPACE/mesa-sdk-stage/opt/devkitpro/portlibs/switch"
+          ls -l switch-launcher/romfs/emu/
+          make -C switch-launcher -j"$(nproc)" SWITCH_VULKAN_SDK="$sdk"
+          ls -l switch-launcher/Vita3K.nro
+
+      - name: 결과물 확인·정리
+        run: |
+          version="$(sed -n 's/^VITA3K_NX_VERSION *:= *//p' switch-launcher/version.mk)"
+          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
+          if [ -f tools/i18n/verify_nro.py ]; then
+            python3 tools/i18n/verify_nro.py switch-launcher/Vita3K.nro switch-launcher/romfs/emu/Vita3K.nro
+          fi
+          mkdir -p out/switch/vita3k
+          cp switch-launcher/Vita3K.nro out/switch/vita3k/Vita3K.nro
+          {
+            echo "Vita3K-nx ${version} 한국어판"
+            echo "원본: https://github.com/NaGaa95/Vita3K-nx"
+            echo "빌드: https://github.com/${GITHUB_REPOSITORY} (${GITHUB_SHA})"
+            echo "Mesa SDK: https://github.com/${MESA_REPO} (${MESA_COMMIT})"
+            echo "SHA-256: $(sha256sum out/switch/vita3k/Vita3K.nro | cut -d' ' -f1)"
+          } > out/BUILD_INFO.txt
+          cat out/BUILD_INFO.txt
+
+      - name: 아티팩트 업로드
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vita3K-nx-${{ env.RELEASE_VERSION }}-ko
+          path: out/
+          if-no-files-found: error
