@@ -1,6 +1,6 @@
 # Vita3K-nx 한국어판
 
-닌텐도 스위치용 PS Vita 에뮬레이터 [NaGaa95/Vita3K-nx](https://github.com/NaGaa95/Vita3K-nx) **1.5.0**에 한국어를 넣은 포크입니다. 번역과 번역을 화면에 그리는 데 필요한 코드만 더했고, 에뮬레이션 동작은 원본과 같습니다.
+닌텐도 스위치용 PS Vita 에뮬레이터 [NaGaa95/Vita3K-nx](https://github.com/NaGaa95/Vita3K-nx) **1.5.1**에 한국어를 넣은 포크입니다. 번역과 번역을 화면에 그리는 데 필요한 코드만 더했고, 에뮬레이션 동작은 원본과 같습니다.
 
 ## 무엇이 한국어로 바뀌나요
 
@@ -22,7 +22,7 @@
 
 ## 설치
 
-1. [Actions 탭의 한국어판 빌드](../../actions/workflows/switch-ko.yml)에서 가장 최근에 성공한 실행을 열고, 아래쪽 Artifacts에서 `Vita3K-nx-1.5.0-ko`를 받습니다. GitHub에 로그인되어 있어야 받을 수 있습니다.
+1. [Actions 탭의 한국어판 빌드](../../actions/workflows/switch-ko.yml)에서 가장 최근에 성공한 실행을 열고, 아래쪽 Artifacts에서 `Vita3K-nx-1.5.1-ko`를 받습니다. GitHub에 로그인되어 있어야 받을 수 있습니다.
 2. 압축을 풀어 `switch/vita3k/Vita3K.nro`를 SD 카드의 `sdmc:/switch/vita3k/Vita3K.nro`에 덮어씁니다. 원본과 같은 자리이고, 게임·저장 데이터·설정은 그대로 남습니다.
 3. Vita3K를 실행합니다. 본체 언어가 한국어가 아니라면 `Settings > Launcher > Language`에서 `한국어`를 고릅니다.
 4. 게임을 처음 실행하거나 설치를 처음 시작할 때 `Vita3K 준비 중...` 화면이 잠깐 나옵니다. 런처가 품고 있는 에뮬레이터 본체를 한국어판으로 바꿔 넣는 과정입니다.

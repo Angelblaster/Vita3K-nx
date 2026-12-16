@@ -76,6 +76,22 @@ void main() {
 }
 )";
 
+// For a frame much larger than the screen: four reads for each pixel, as one misses most of the frame
+static const char *const screen_reduce_source = R"(#version 460
+
+layout(location = 0) in vec2 uv_frag;
+layout(binding = 0) uniform sampler2D fb;
+
+layout(location = 0) out vec4 color_frag;
+
+void main() {
+    vec4 offset = 0.25 * vec4(dFdx(uv_frag.x), dFdy(uv_frag.y), -dFdx(uv_frag.x), -dFdy(uv_frag.y));
+    vec3 color = texture(fb, uv_frag + offset.xy).rgb + texture(fb, uv_frag + offset.zy).rgb
+        + texture(fb, uv_frag + offset.xw).rgb + texture(fb, uv_frag + offset.zw).rgb;
+    color_frag = vec4(0.25 * color, 1.0);
+}
+)";
+
 static const char *const screen_bicubic_source = R"(#version 460
 
 layout(location = 0) in vec2 uv_frag;
@@ -231,6 +247,26 @@ void main() {
 }
 )";
 
+// Reads the frame itself at the pixels of the screen. The position given to FsrRcasF is the distance to this pixel
+static const char *const fsr_sharpen_source = R"(
+AF4 FsrRcasLoadF(ASU2 p) {
+    vec4 limits = AF4_AU4(pc.constants[1]);
+    return texture(fb, clamp(uv_frag + vec2(p) * AF2_AU2(pc.constants[2].xy), limits.xy, limits.zw));
+}
+void FsrRcasInputF(inout AF1 r, inout AF1 g, inout AF1 b) {}
+
+void main() {
+    AF3 c;
+    FsrRcasF(c.r, c.g, c.b, AU2(0), pc.constants[0]);
+    color_frag = vec4(c, 1.0);
+}
+)";
+
+// Above 2x on a 720p screen, and above 3x on a 1080p one
+static bool is_much_larger(const Viewport &viewport, float width, float height) {
+    return viewport.width > 1.6f * width || viewport.height > 1.6f * height;
+}
+
 ScreenRenderer::ScreenRenderer(DKState &state)
     : state(state)
     , frame_generation(state) {}
@@ -246,7 +282,8 @@ void ScreenRenderer::load_fsr_shaders() {
 
     const std::string library = std::string(ffx_a.data(), ffx_a.size()) + std::string(ffx_fsr1.data(), ffx_fsr1.size()) + fsr_interface;
     if (!state.shader_cache.load_builtin(fsr_easu_shader, "fsr_easu.frag", std::string(fsr_header) + "#define FSR_EASU_F 1\n" + library + fsr_easu_source, DkStage_Fragment)
-        || !state.shader_cache.load_builtin(fsr_rcas_shader, "fsr_rcas.frag", std::string(fsr_header) + "#define FSR_RCAS_F 1\n" + library + fsr_rcas_source, DkStage_Fragment))
+        || !state.shader_cache.load_builtin(fsr_rcas_shader, "fsr_rcas.frag", std::string(fsr_header) + "#define FSR_RCAS_F 1\n" + library + fsr_rcas_source, DkStage_Fragment)
+        || !state.shader_cache.load_builtin(fsr_sharpen_shader, "fsr_sharpen.frag", std::string(fsr_header) + "#define FSR_RCAS_F 1\n" + library + fsr_sharpen_source, DkStage_Fragment))
         LOG_ERROR("The FSR shaders could not be compiled, FSR is not available");
 }
 
@@ -260,6 +297,7 @@ bool ScreenRenderer::load_shaders() {
     // optional filters
     cache.load_builtin(fragment_shaders[1], "screen_bicubic.frag", screen_bicubic_source, DkStage_Fragment);
     cache.load_builtin(fragment_shaders[2], "screen_fxaa.frag", screen_fxaa_source, DkStage_Fragment);
+    cache.load_builtin(fragment_shaders[3], "screen_reduce.frag", screen_reduce_source, DkStage_Fragment);
     load_fsr_shaders();
     return true;
 }
@@ -491,13 +529,41 @@ void ScreenRenderer::draw(const Shader &fragment_shader, uint32_t slot, uint32_t
 }
 
 bool ScreenRenderer::render_fsr(uint32_t slot, const Viewport &viewport) {
-    if (fsr_easu_shader.status.load(std::memory_order_acquire) != ShaderStatus::Ready || fsr_rcas_shader.status.load(std::memory_order_acquire) != ShaderStatus::Ready)
-        return false;
+    for (const Shader *shader : { &fsr_easu_shader, &fsr_rcas_shader, &fsr_sharpen_shader, &fragment_shaders[3] }) {
+        if (shader->status.load(std::memory_order_acquire) != ShaderStatus::Ready)
+            return false;
+    }
 
     // whole pixels, as the second pass reads the first one texel by texel
     const DisplayRect rect = frame_rect();
     const uint32_t output_width = std::clamp(static_cast<uint32_t>(std::lround(rect.w)), 1U, width);
     const uint32_t output_height = std::clamp(static_cast<uint32_t>(std::lround(rect.h)), 1U, height);
+    const float origin_x = static_cast<float>((width - output_width) / 2);
+    const float origin_y = static_cast<float>((height - output_height) / 2);
+    const Area output_area{ origin_x, origin_y, static_cast<float>(output_width), static_cast<float>(output_height) };
+    const float scale_x = static_cast<float>(viewport.width) / static_cast<float>(output_width);
+    const float scale_y = static_cast<float>(viewport.height) / static_cast<float>(output_height);
+    const float texel_x = 1.0f / static_cast<float>(viewport.texture_width);
+    const float texel_y = 1.0f / static_cast<float>(viewport.texture_height);
+    // FsrRcasCon
+    const float sharpness = std::exp2(-state.fsr_sharpness.load(std::memory_order_relaxed));
+
+    // there is nothing to upscale in a frame at least as large as the screen
+    const bool reduce = is_much_larger(viewport, output_area.width, output_area.height);
+    if (!reduce && viewport.width >= output_width && viewport.height >= output_height) {
+        const float step_x = scale_x * texel_x;
+        const float step_y = scale_y * texel_y;
+        const FsrParams params{
+            { { sharpness },
+                { static_cast<float>(viewport.offset_x) * texel_x + 0.5f * step_x, static_cast<float>(viewport.offset_y) * texel_y + 0.5f * step_y,
+                    static_cast<float>(viewport.offset_x + viewport.width) * texel_x - 0.5f * step_x, static_cast<float>(viewport.offset_y + viewport.height) * texel_y - 0.5f * step_y },
+                { step_x, step_y } },
+            {}, {}
+        };
+        draw(fsr_sharpen_shader, slot, LINEAR_SAMPLER_SLOT, viewport, output_area, width, height, &params, sizeof(params));
+        return true;
+    }
+
     if (!fsr_image || fsr_image.width != output_width || fsr_image.height != output_height) {
         state.destroy_image(fsr_image);
         if (!state.create_image(fsr_image, DkImageFormat_RGBA8_Unorm, output_width, output_height, DkImageFlags_UsageRender))
@@ -506,10 +572,6 @@ bool ScreenRenderer::render_fsr(uint32_t slot, const Viewport &viewport) {
     }
 
     // FsrEasuConOffset
-    const float scale_x = static_cast<float>(viewport.width) / static_cast<float>(output_width);
-    const float scale_y = static_cast<float>(viewport.height) / static_cast<float>(output_height);
-    const float texel_x = 1.0f / static_cast<float>(viewport.texture_width);
-    const float texel_y = 1.0f / static_cast<float>(viewport.texture_height);
     const FsrParams easu_params{
         { { scale_x, scale_y, 0.5f * scale_x - 0.5f + static_cast<float>(viewport.offset_x), 0.5f * scale_y - 0.5f + static_cast<float>(viewport.offset_y) },
             { texel_x, texel_y, texel_x, -texel_y },
@@ -520,14 +582,14 @@ bool ScreenRenderer::render_fsr(uint32_t slot, const Viewport &viewport) {
     const DkCmdBuf cmd = state.cmd;
     const DkImageView upscaled_view = fsr_image.view();
     dkCmdBufBindRenderTarget(cmd, &upscaled_view, nullptr);
-    draw(fsr_easu_shader, slot, LINEAR_SAMPLER_SLOT, viewport, { 0.0f, 0.0f, static_cast<float>(output_width), static_cast<float>(output_height) },
-        output_width, output_height, &easu_params, sizeof(easu_params));
+    const Area upscaled_area{ 0.0f, 0.0f, output_area.width, output_area.height };
+    if (reduce)
+        draw(fragment_shaders[3], slot, LINEAR_SAMPLER_SLOT, viewport, upscaled_area, output_width, output_height);
+    else
+        draw(fsr_easu_shader, slot, LINEAR_SAMPLER_SLOT, viewport, upscaled_area, output_width, output_height, &easu_params, sizeof(easu_params));
 
-    // FsrRcasCon
-    const float origin_x = static_cast<float>((width - output_width) / 2);
-    const float origin_y = static_cast<float>((height - output_height) / 2);
     const FsrParams rcas_params{
-        { { std::exp2(-state.fsr_sharpness.load(std::memory_order_relaxed)) } },
+        { { sharpness } },
         { origin_x, origin_y }, {}
     };
     const Viewport upscaled{
@@ -541,8 +603,7 @@ bool ScreenRenderer::render_fsr(uint32_t slot, const Viewport &viewport) {
     dkCmdBufBarrier(cmd, DkBarrier_Fragments, DkInvalidateFlags_Image);
     const DkImageView target_view = target->view();
     dkCmdBufBindRenderTarget(cmd, &target_view, nullptr);
-    draw(fsr_rcas_shader, fsr_image.slot, NEAREST_SAMPLER_SLOT, upscaled, { origin_x, origin_y, static_cast<float>(output_width), static_cast<float>(output_height) },
-        width, height, &rcas_params, sizeof(rcas_params));
+    draw(fsr_rcas_shader, fsr_image.slot, NEAREST_SAMPLER_SLOT, upscaled, output_area, width, height, &rcas_params, sizeof(rcas_params));
     return true;
 }
 
@@ -559,6 +620,8 @@ void ScreenRenderer::render(uint32_t slot, const Viewport &viewport) {
     else if (filter == Filter::Fxaa && fragment_shaders[2].status.load(std::memory_order_acquire) == ShaderStatus::Ready)
         fragment_shader = &fragment_shaders[2];
     const DisplayRect rect = frame_rect();
+    if (filter == Filter::Bilinear && is_much_larger(viewport, rect.w, rect.h) && fragment_shaders[3].status.load(std::memory_order_acquire) == ShaderStatus::Ready)
+        fragment_shader = &fragment_shaders[3];
     draw(*fragment_shader, slot, filter == Filter::Nearest ? NEAREST_SAMPLER_SLOT : LINEAR_SAMPLER_SLOT, viewport, { rect.x, rect.y, rect.w, rect.h }, width, height);
 }
 

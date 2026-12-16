@@ -316,6 +316,10 @@ vk::Sampler NearestScreenFilter::create_sampler() {
     return screen.state.device.createSampler(sampler_info);
 }
 
+std::string_view BilinearScreenFilter::get_fragment_name() {
+    return "render_main_bilinear.frag.spv";
+}
+
 vk::Sampler BilinearScreenFilter::create_sampler() {
     vk::SamplerCreateInfo sampler_info{
         .magFilter = vk::Filter::eLinear,
@@ -929,6 +933,15 @@ struct RcasConstant {
     float sharpening;
 };
 
+struct SharpenConstant {
+    // the first and the last pixel in the frame
+    float limits[4];
+    float pixel_step[2];
+    vk::Extent2D output_size;
+    vk::Extent2D offset;
+    float sharpening;
+};
+
 FSRScreenFilter::~FSRScreenFilter() {
     vk::Device device = screen.state.device;
     screen.state.wait_device_idle();
@@ -937,11 +950,14 @@ FSRScreenFilter::~FSRScreenFilter() {
 
     device.destroy(pipeline_easu);
     device.destroy(pipeline_rcas);
+    device.destroy(pipeline_sharpen);
     device.destroy(pipeline_layout_easu);
     device.destroy(pipeline_layout_rcas);
+    device.destroy(pipeline_layout_sharpen);
     device.destroy(descriptor_pool);
     device.destroy(descriptor_set_layout);
 
+    device.destroy(sharpen_shader);
     device.destroy(rcas_shader);
     device.destroy(easu_shader);
 }
@@ -961,11 +977,10 @@ void FSRScreenFilter::init() {
 
     fs::path builtin_shaders_path = screen.state.static_assets / "shaders-builtin/vulkan";
 
-    const auto easu_shader_path = builtin_shaders_path / "fsr_filter_easu.comp.spv";
-    const auto frcas_shader_path = builtin_shaders_path / "fsr_filter_rcas.comp.spv";
-
-    easu_shader = vkutil::load_shader(screen.state.device, easu_shader_path);
-    rcas_shader = vkutil::load_shader(screen.state.device, frcas_shader_path);
+    const bool use_float16 = screen.state.support_float16;
+    easu_shader = vkutil::load_shader(device, builtin_shaders_path / (use_float16 ? "fsr_filter_easu.comp.spv" : "fsr_filter_easu_fp32.comp.spv"));
+    rcas_shader = vkutil::load_shader(device, builtin_shaders_path / (use_float16 ? "fsr_filter_rcas.comp.spv" : "fsr_filter_rcas_fp32.comp.spv"));
+    sharpen_shader = vkutil::load_shader(device, builtin_shaders_path / "fsr_filter_sharpen.comp.spv");
 
     std::array<vk::DescriptorSetLayoutBinding, 3> layout_bindings = {
         // src img
@@ -996,16 +1011,16 @@ void FSRScreenFilter::init() {
     std::array<vk::DescriptorPoolSize, 3> pool_sizes{
         vk::DescriptorPoolSize{
             .type = vk::DescriptorType::eSampledImage,
-            .descriptorCount = screen.swapchain_size * 2 },
+            .descriptorCount = screen.swapchain_size * 3 },
         vk::DescriptorPoolSize{
             .type = vk::DescriptorType::eStorageImage,
-            .descriptorCount = screen.swapchain_size * 2 },
+            .descriptorCount = screen.swapchain_size * 3 },
         vk::DescriptorPoolSize{
             .type = vk::DescriptorType::eSampler,
-            .descriptorCount = screen.swapchain_size * 2 },
+            .descriptorCount = screen.swapchain_size * 3 },
     };
     vk::DescriptorPoolCreateInfo pool_info{
-        .maxSets = screen.swapchain_size * 2,
+        .maxSets = screen.swapchain_size * 3,
     };
     pool_info.setPoolSizes(pool_sizes);
     descriptor_pool = device.createDescriptorPool(pool_info);
@@ -1013,7 +1028,7 @@ void FSRScreenFilter::init() {
     vk::DescriptorSetAllocateInfo descr_set_info{
         .descriptorPool = descriptor_pool,
     };
-    std::vector<vk::DescriptorSetLayout> descr_set_layouts(screen.swapchain_size * 2, descriptor_set_layout);
+    std::vector<vk::DescriptorSetLayout> descr_set_layouts(screen.swapchain_size * 3, descriptor_set_layout);
     descr_set_info.setSetLayouts(descr_set_layouts);
     descriptor_sets = device.allocateDescriptorSets(descr_set_info);
 
@@ -1030,7 +1045,10 @@ void FSRScreenFilter::init() {
     push_constant.size = sizeof(RcasConstant);
     pipeline_layout_rcas = device.createPipelineLayout(layout_info);
 
-    // create easu and rcas pipelines
+    push_constant.size = sizeof(SharpenConstant);
+    pipeline_layout_sharpen = device.createPipelineLayout(layout_info);
+
+    // create the pipelines
     vk::ComputePipelineCreateInfo compute_info{
         .stage = {
             .stage = vk::ShaderStageFlagBits::eCompute,
@@ -1049,6 +1067,13 @@ void FSRScreenFilter::init() {
     if (result.result != vk::Result::eSuccess)
         LOG_ERROR("Failed to create compute pipeline");
     pipeline_rcas = result.value;
+
+    compute_info.stage.module = sharpen_shader;
+    compute_info.layout = pipeline_layout_sharpen;
+    result = device.createComputePipeline(nullptr, compute_info);
+    if (result.result != vk::Result::eSuccess)
+        LOG_ERROR("Failed to create compute pipeline");
+    pipeline_sharpen = result.value;
 
     // create intermediate images
     intermediate_images.resize(screen.swapchain_size);
@@ -1119,6 +1144,9 @@ void FSRScreenFilter::on_resize() {
             .setDstSet(descriptor_sets[i * 2 + 1])
             .setDstBinding(2)
             .setDescriptorType(vk::DescriptorType::eStorageImage);
+        // sharpen dst
+        write_descr.push_back(write_descr[i * 3 + 2]);
+        write_descr.back().setDstSet(descriptor_sets[screen.swapchain_size * 2 + i]);
     }
     screen.state.device.updateDescriptorSets(write_descr, {});
 }
@@ -1153,13 +1181,18 @@ void FSRScreenFilter::render(bool is_pre_renderpass, vk::ImageView src_img, vk::
         screen.state.device.updateDescriptorSets(writes, {});
     }
 
-    // update descriptor set, (only the easu src)
+    // a frame at least as large as the screen is only sharpened, unless it is so large that the first pass reduces it
+    const bool need_first_pass = viewport.width < output_size.width || viewport.height < output_size.height
+        || viewport.width > 1.6f * output_size.width || viewport.height > 1.6f * output_size.height;
+    const vk::DescriptorSet sharpen_set = descriptor_sets[screen.swapchain_size * 2 + screen.swapchain_image_idx];
+
+    // update descriptor set, (only the src of the first pass)
     vk::DescriptorImageInfo descr_image_info{
         .imageView = src_img,
         .imageLayout = src_layout,
     };
     vk::WriteDescriptorSet write_descr{
-        .dstSet = descriptor_sets[2 * screen.swapchain_image_idx],
+        .dstSet = need_first_pass ? descriptor_sets[2 * screen.swapchain_image_idx] : sharpen_set,
         .dstBinding = 1,
         .dstArrayElement = 0,
         .descriptorType = vk::DescriptorType::eSampledImage,
@@ -1168,22 +1201,31 @@ void FSRScreenFilter::render(bool is_pre_renderpass, vk::ImageView src_img, vk::
     screen.state.device.updateDescriptorSets(write_descr, {});
 
     vk::CommandBuffer cmd_buffer = screen.current_cmd_buffer;
-    // first, make a barrier to make sure we can write to the intermediate texture
-    // we don't care about the previous content
-    intermediate_images[screen.swapchain_image_idx].transition_to_discard(cmd_buffer, vkutil::ImageLayout::StorageImage);
-
-    // upscaling pass
-    cmd_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline_easu);
-    cmd_buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline_layout_easu, 0, descriptor_sets[2 * screen.swapchain_image_idx], {});
-    // push the viewport to the shader
-    EasuConstant easu_constant{
-        .viewport = viewport,
-        .output_size = output_size
+    // the game's frame was just rendered
+    const vk::MemoryBarrier frame_barrier{
+        .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+        .dstAccessMask = vk::AccessFlagBits::eShaderRead
     };
-    cmd_buffer.pushConstants(pipeline_layout_easu, vk::ShaderStageFlagBits::eCompute, 0, sizeof(EasuConstant), &easu_constant);
+    cmd_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput, vk::PipelineStageFlagBits::eComputeShader, {}, frame_barrier, {}, {});
+
     const int dispatch_x = (output_size.width + 15) / 16;
     const int dispatch_y = (output_size.height + 15) / 16;
-    cmd_buffer.dispatch(dispatch_x, dispatch_y, 1);
+    if (need_first_pass) {
+        // first, make a barrier to make sure we can write to the intermediate texture
+        // we don't care about the previous content
+        intermediate_images[screen.swapchain_image_idx].transition_to_discard(cmd_buffer, vkutil::ImageLayout::StorageImage);
+
+        // upscaling pass, or reducing
+        cmd_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline_easu);
+        cmd_buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline_layout_easu, 0, descriptor_sets[2 * screen.swapchain_image_idx], {});
+        // push the viewport to the shader
+        EasuConstant easu_constant{
+            .viewport = viewport,
+            .output_size = output_size
+        };
+        cmd_buffer.pushConstants(pipeline_layout_easu, vk::ShaderStageFlagBits::eCompute, 0, sizeof(EasuConstant), &easu_constant);
+        cmd_buffer.dispatch(dispatch_x, dispatch_y, 1);
+    }
 
     // meanwhile, we need to clear the swapchain surface
     vk::ImageMemoryBarrier barrier{
@@ -1203,7 +1245,8 @@ void FSRScreenFilter::render(bool is_pre_renderpass, vk::ImageView src_img, vk::
     cmd_buffer.clearColorImage(screen.swapchain_images[screen.swapchain_image_idx], vk::ImageLayout::eTransferDstOptimal, clear_color, vkutil::color_subresource_range);
 
     // then transition the read texture to sampled // wait for the previous compute shader to be done
-    intermediate_images[screen.swapchain_image_idx].transition_to(cmd_buffer, vkutil::ImageLayout::SampledImage);
+    if (need_first_pass)
+        intermediate_images[screen.swapchain_image_idx].transition_to(cmd_buffer, vkutil::ImageLayout::SampledImage);
 
     if (screen.swapchain_has_storage) {
         // also transition the swapchain image to general
@@ -1224,13 +1267,33 @@ void FSRScreenFilter::render(bool is_pre_renderpass, vk::ImageView src_img, vk::
     }
 
     // sharpening pass
-    cmd_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline_rcas);
-    cmd_buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline_layout_rcas, 0, descriptor_sets[2 * screen.swapchain_image_idx + 1], {});
-    RcasConstant rcas_constant{
+    const RcasConstant rcas_constant{
         .offset = screen.swapchain_has_storage ? output_offset : vk::Extent2D{},
         .sharpening = screen.state.fsr_sharpness.load(std::memory_order_relaxed)
     };
-    cmd_buffer.pushConstants(pipeline_layout_rcas, vk::ShaderStageFlagBits::eCompute, 0, sizeof(RcasConstant), &rcas_constant);
+    if (need_first_pass) {
+        cmd_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline_rcas);
+        cmd_buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline_layout_rcas, 0, descriptor_sets[2 * screen.swapchain_image_idx + 1], {});
+        cmd_buffer.pushConstants(pipeline_layout_rcas, vk::ShaderStageFlagBits::eCompute, 0, sizeof(RcasConstant), &rcas_constant);
+    } else {
+        const float texture_width = static_cast<float>(viewport.texture_width);
+        const float texture_height = static_cast<float>(viewport.texture_height);
+        const float step_x = static_cast<float>(viewport.width) / static_cast<float>(output_size.width) / texture_width;
+        const float step_y = static_cast<float>(viewport.height) / static_cast<float>(output_size.height) / texture_height;
+        const SharpenConstant sharpen_constant{
+            .limits = { static_cast<float>(viewport.offset_x) / texture_width + 0.5f * step_x,
+                static_cast<float>(viewport.offset_y) / texture_height + 0.5f * step_y,
+                static_cast<float>(viewport.offset_x + viewport.width) / texture_width - 0.5f * step_x,
+                static_cast<float>(viewport.offset_y + viewport.height) / texture_height - 0.5f * step_y },
+            .pixel_step = { step_x, step_y },
+            .output_size = output_size,
+            .offset = rcas_constant.offset,
+            .sharpening = rcas_constant.sharpening
+        };
+        cmd_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline_sharpen);
+        cmd_buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline_layout_sharpen, 0, sharpen_set, {});
+        cmd_buffer.pushConstants(pipeline_layout_sharpen, vk::ShaderStageFlagBits::eCompute, 0, sizeof(SharpenConstant), &sharpen_constant);
+    }
     cmd_buffer.dispatch(dispatch_x, dispatch_y, 1);
 
     if (!screen.swapchain_has_storage) {
