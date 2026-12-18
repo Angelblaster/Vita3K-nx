@@ -47,6 +47,7 @@
 #include <overlay/hangul_common.h>
 #include <overlay/pause_overlay.h>
 #include <renderer/functions.h>
+#include <renderer/lsfg_config.h>
 #include <renderer/vulkan/lsfg.h>
 #include <renderer/deko3d/lsfg_session.h>
 #include <renderer/frame_host.h>
@@ -92,6 +93,52 @@
 #include <vector>
 
 namespace {
+
+// The overlay's system dialogs, shader preparation screen, and performance overlay
+// draw text with the Vita firmware fonts (sa0:data/font/pvf), which come from Sony's
+// separate font package. Without them the Switch's own system fonts stand in:
+// written once from pl's shared memory to this folder, under the names
+// overlay/src/font.cpp looks for.
+#define SWITCH_FONT_DIR VITA3K_SWITCH_SD_DIR "fonts/"
+
+void switch_write_shared_fonts() {
+    static const struct {
+        PlSharedFontType type;
+        const char *file;
+    } fonts[] = {
+        { PlSharedFontType_Standard, "switch_standard.ttf" },
+        { PlSharedFontType_ChineseSimplified, "switch_chinese_simplified.ttf" },
+        { PlSharedFontType_ChineseTraditional, "switch_chinese_traditional.ttf" },
+        { PlSharedFontType_KO, "switch_korean.ttf" },
+    };
+    bool missing = false;
+    struct stat st;
+    for (const auto &font : fonts)
+        missing |= stat((std::string(SWITCH_FONT_DIR) + font.file).c_str(), &st) != 0;
+    if (!missing)
+        return;
+    if (R_FAILED(plInitialize(PlServiceType_User))) {
+        LOG_WARN("System fonts unavailable (pl); overlays show no text without the Vita font package");
+        return;
+    }
+    mkdir(SWITCH_FONT_DIR, 0777);
+    for (const auto &font : fonts) {
+        const std::string path = std::string(SWITCH_FONT_DIR) + font.file;
+        PlFontData data = {};
+        if (stat(path.c_str(), &st) == 0 || R_FAILED(plGetSharedFontByType(&data, font.type)) || !data.address)
+            continue;
+        const std::string part = path + ".part";
+        FILE *f = std::fopen(part.c_str(), "wb");
+        const bool written = f && std::fwrite(data.address, 1, data.size, f) == data.size;
+        if (f && std::fclose(f) != 0)
+            continue;
+        if (written && std::rename(part.c_str(), path.c_str()) == 0)
+            LOG_INFO("Wrote the Switch system font {} ({} KiB) for overlay text", path, data.size >> 10);
+        else
+            std::remove(part.c_str());
+    }
+    plExit();
+}
 
 // libnx NWindow-backed frame host. Vulkan creates its own surface from handle();
 // OpenGL and Zink use the EGL context owned here. Vita3K's render thread takes
@@ -277,9 +324,10 @@ public:
     }
 
     std::vector<std::string> font_dirs() const override {
-        // The Vita firmware font (pfs) lives under the emulated vita fs; the
-        // overlay falls back to its built-in glyphs if none is found.
-        return {};
+        // The Vita firmware fonts live under the emulated vita fs; the
+        // Switch's system fonts stand in for them (switch_write_shared_fonts).
+        switch_write_shared_fonts();
+        return { SWITCH_FONT_DIR };
     }
 
     void *get_proc_address(const char *name) const override {
@@ -1311,6 +1359,7 @@ enum class QuickMenuScreen {
     TrophyGroups,
     TrophyList,
     Settings,
+    FrameGen,
     Cheats,
 };
 
@@ -1443,6 +1492,20 @@ static std::vector<overlay::list_row> build_trophy_rows(const SwitchTrophyGroup 
 // owns config.yml and rewrites it on every launch.
 enum LiveSetting {
     LIVE_SCREEN_FILTER = 0,
+    LIVE_FSR_SHARPNESS,
+    LIVE_LSFG_ENABLED,
+    LIVE_LSFG_MODE,
+    LIVE_LSFG_MULTIPLIER,
+    LIVE_LSFG_TARGET_FPS,
+    LIVE_LSFG_FLOW,
+    LIVE_LSFG_PERFORMANCE,
+#ifdef __SWITCH2__
+    LIVE_LSFG_FP16,
+    LIVE_LSFG_120HZ,
+#endif
+    LIVE_MAKO_SCALER,
+    LIVE_MAKO_SHARPNESS,
+    LIVE_MAKO_SMAA,
     LIVE_VSYNC,
     LIVE_STRETCH,
     LIVE_VBLANK_RATE,
@@ -1453,6 +1516,88 @@ enum LiveSetting {
     LIVE_PERF_POSITION,
     LIVE_SETTING_COUNT,
 };
+
+static bool switch_lsfg_prepared(const EmuEnvState &emuenv) {
+    if (emuenv.backend_renderer == renderer::Backend::Deko3D)
+        return renderer::deko3d::lsfg::is_session_prepared();
+    return emuenv.backend_renderer == renderer::Backend::Vulkan && renderer::vulkan::lsfg::is_session_prepared();
+}
+
+static bool switch_lsfg_available(const EmuEnvState &emuenv) {
+    if (emuenv.backend_renderer == renderer::Backend::Deko3D)
+        return renderer::deko3d::lsfg::is_available();
+    return emuenv.backend_renderer == renderer::Backend::Vulkan && renderer::vulkan::lsfg::is_available();
+}
+
+static bool switch_lsfg_enabled(const EmuEnvState &emuenv) {
+    return emuenv.backend_renderer == renderer::Backend::Deko3D ? renderer::deko3d::lsfg::is_enabled() : renderer::vulkan::lsfg::is_enabled();
+}
+
+static bool switch_request_lsfg(const EmuEnvState &emuenv, const bool enabled) {
+    return emuenv.backend_renderer == renderer::Backend::Deko3D ? renderer::deko3d::lsfg::request_enabled(enabled)
+                                                                : renderer::vulkan::lsfg::request_enabled(enabled);
+}
+
+static bool switch_framegen_menu_available(const EmuEnvState &emuenv) {
+    return emuenv.backend_renderer == renderer::Backend::Deko3D || emuenv.backend_renderer == renderer::Backend::Vulkan;
+}
+
+static bool is_framegen_live_setting(int setting) {
+    return setting == LIVE_LSFG_ENABLED || setting == LIVE_LSFG_MODE || setting == LIVE_LSFG_MULTIPLIER
+        || setting == LIVE_LSFG_TARGET_FPS || setting == LIVE_LSFG_FLOW || setting == LIVE_LSFG_PERFORMANCE
+#ifdef __SWITCH2__
+        || setting == LIVE_LSFG_FP16 || setting == LIVE_LSFG_120HZ
+#endif
+        || setting == LIVE_MAKO_SCALER || setting == LIVE_MAKO_SHARPNESS || setting == LIVE_MAKO_SMAA;
+}
+
+static std::vector<int> shown_live_settings(const EmuEnvState &emuenv) {
+    std::vector<int> shown;
+    const auto &cc = emuenv.cfg.current_config;
+    for (int setting = 0; setting < LIVE_SETTING_COUNT; setting++) {
+        if (is_framegen_live_setting(setting))
+            continue;
+        if (setting == LIVE_FSR_SHARPNESS && cc.screen_filter != "FSR")
+            continue;
+        if ((setting == LIVE_PERF_DETAIL || setting == LIVE_PERF_POSITION) && !emuenv.cfg.performance_overlay)
+            continue;
+        shown.push_back(setting);
+    }
+    return shown;
+}
+
+static std::vector<int> shown_live_framegen_settings(const EmuEnvState &emuenv) {
+    std::vector<int> shown;
+    const auto &cc = emuenv.cfg.current_config;
+    if (!switch_framegen_menu_available(emuenv))
+        return shown;
+    const bool lsfg_avail = switch_lsfg_available(emuenv);
+    const bool lsfg_on = lsfg_avail && switch_lsfg_enabled(emuenv);
+    const bool lsfg_ready = lsfg_on && switch_lsfg_prepared(emuenv);
+    const bool lsfg_fixed = cc.switch_lsfg_mode == "fixed";
+    for (int setting = 0; setting < LIVE_SETTING_COUNT; setting++) {
+        if (!is_framegen_live_setting(setting))
+            continue;
+        if (setting == LIVE_LSFG_ENABLED && !lsfg_avail)
+            continue;
+        if (setting == LIVE_MAKO_SHARPNESS && !cc.switch_mako_scaler)
+            continue;
+        if ((setting == LIVE_LSFG_MODE || setting == LIVE_LSFG_MULTIPLIER || setting == LIVE_LSFG_TARGET_FPS
+                || setting == LIVE_LSFG_FLOW || setting == LIVE_LSFG_PERFORMANCE
+#ifdef __SWITCH2__
+                || setting == LIVE_LSFG_FP16 || setting == LIVE_LSFG_120HZ
+#endif
+                )
+            && !lsfg_ready)
+            continue;
+        if (setting == LIVE_LSFG_MULTIPLIER && !lsfg_fixed)
+            continue;
+        if (setting == LIVE_LSFG_TARGET_FPS && lsfg_fixed)
+            continue;
+        shown.push_back(setting);
+    }
+    return shown;
+}
 
 static std::vector<const char *> supported_screen_filters(EmuEnvState &emuenv) {
     std::vector<const char *> filters;
@@ -1474,7 +1619,8 @@ static std::vector<const char *> supported_screen_filters(EmuEnvState &emuenv) {
     return filters;
 }
 
-static std::vector<overlay::list_row> build_live_setting_rows(EmuEnvState &emuenv) {
+static overlay::list_row build_live_setting_row(const EmuEnvState &emuenv, int setting) {
+    // The quick menu is in the language of the launcher: lang::ui()
     static constexpr std::array<lang::str, 4> detail_names = {
         lang::str::live_detail_minimum, lang::str::live_detail_low,
         lang::str::live_detail_medium, lang::str::live_detail_maximum
@@ -1485,35 +1631,121 @@ static std::vector<overlay::list_row> build_live_setting_rows(EmuEnvState &emuen
     };
 
     const auto &cc = emuenv.cfg.current_config;
-    std::vector<overlay::list_row> rows(LIVE_SETTING_COUNT);
+    overlay::list_row row;
+    switch (setting) {
+    case LIVE_SCREEN_FILTER:
+        row.primary = lang::ui(lang::str::live_screen_filter);
+        row.value = cc.screen_filter.empty() ? lang::ui(lang::str::live_filter_none) : cc.screen_filter;
+        break;
+    case LIVE_FSR_SHARPNESS:
+        row.primary = lang::ui(lang::str::live_fsr_sharpness);
+        row.value = fmt::format("{:.1f}", cc.fsr_sharpness);
+        row.dimmed = cc.screen_filter != "FSR";
+        break;
+    case LIVE_LSFG_ENABLED:
+        row.primary = "LSFG";
+        row.toggle = switch_lsfg_available(emuenv) && switch_lsfg_enabled(emuenv);
+        break;
+    case LIVE_LSFG_MODE:
+        row.primary = lang::ui(lang::str::live_lsfg_mode);
+        row.value = lang::ui(cc.switch_lsfg_mode == "fixed" ? lang::str::live_lsfg_fixed : lang::str::live_lsfg_adaptive);
+        break;
+    case LIVE_LSFG_MULTIPLIER:
+        row.primary = lang::ui(lang::str::live_lsfg_multiplier);
+        row.value = fmt::format("{}x", std::clamp(cc.switch_lsfg_multiplier, 2, 4));
+        break;
+    case LIVE_LSFG_TARGET_FPS:
+        row.primary = lang::ui(lang::str::live_lsfg_target);
+        row.value = cc.switch_lsfg_target_fps <= 0 ? lang::ui(lang::str::live_auto) : fmt::format("{} FPS", cc.switch_lsfg_target_fps);
+        break;
+    case LIVE_LSFG_FLOW:
+        row.primary = lang::ui(lang::str::live_lsfg_flow);
+        row.value = cc.switch_lsfg_flow_scale >= 1.0f ? "100%" : cc.switch_lsfg_flow_scale >= 0.5f ? "50%"
+                                                                                                  : "25%";
+        break;
+    case LIVE_LSFG_PERFORMANCE:
+        row.primary = lang::ui(lang::str::live_lsfg_performance);
+        row.toggle = cc.switch_lsfg_performance;
+        break;
+#ifdef __SWITCH2__
+    case LIVE_LSFG_FP16:
+        row.primary = lang::ui(lang::str::live_lsfg_fp16);
+        row.toggle = cc.switch_lsfg_fp16;
+        break;
+    case LIVE_LSFG_120HZ:
+        row.primary = lang::ui(lang::str::live_lsfg_120hz);
+        row.toggle = cc.switch_lsfg_120hz;
+        break;
+#endif
+    case LIVE_MAKO_SCALER:
+        row.primary = lang::ui(lang::str::live_mako_scaler);
+        row.toggle = cc.switch_mako_scaler;
+        break;
+    case LIVE_MAKO_SHARPNESS:
+        row.primary = lang::ui(lang::str::live_mako_sharpness);
+        row.value = fmt::format("{}%", std::clamp(cc.switch_mako_sharpness, 0, 100));
+        break;
+    case LIVE_MAKO_SMAA:
+        row.primary = "MAKO SMAA";
+        row.toggle = cc.switch_mako_smaa;
+        break;
+    case LIVE_VSYNC:
+        row.primary = lang::ui(lang::str::live_vsync);
+        row.toggle = cc.v_sync;
+        break;
+    case LIVE_STRETCH:
+        row.primary = lang::ui(lang::str::live_stretch);
+        row.toggle = cc.stretch_the_display_area;
+        break;
+    case LIVE_VBLANK_RATE:
+        row.primary = lang::ui(lang::str::live_vblank_rate);
+        row.value = cc.vblank_rate > 0 ? fmt::format("{} Hz", cc.vblank_rate) : lang::ui(lang::str::live_vblank_screen);
+        break;
+    case LIVE_SURFACE_SYNC:
+        row.primary = lang::ui(lang::str::live_surface_sync);
+        row.toggle = cc.disable_surface_sync;
+        break;
+    case LIVE_AUDIO_VOLUME:
+        row.primary = lang::ui(lang::str::live_audio_volume);
+        row.value = fmt::format("{}%", cc.audio_volume);
+        break;
+    case LIVE_PERF_OVERLAY:
+        row.primary = lang::ui(lang::str::live_perf_overlay);
+        row.toggle = emuenv.cfg.performance_overlay;
+        break;
+    case LIVE_PERF_DETAIL: {
+        const int detail = std::clamp(emuenv.cfg.performance_overlay_detail, 0,
+            static_cast<int>(detail_names.size()) - 1);
+        row.primary = lang::ui(lang::str::live_perf_detail);
+        row.value = lang::ui(detail_names[static_cast<size_t>(detail)]);
+        row.dimmed = !emuenv.cfg.performance_overlay;
+        break;
+    }
+    case LIVE_PERF_POSITION: {
+        const int position = std::clamp(emuenv.cfg.performance_overlay_position, 0,
+            static_cast<int>(position_names.size()) - 1);
+        row.primary = lang::ui(lang::str::live_perf_position);
+        row.value = lang::ui(position_names[static_cast<size_t>(position)]);
+        row.dimmed = !emuenv.cfg.performance_overlay;
+        break;
+    }
+    default:
+        break;
+    }
+    return row;
+}
 
-    rows[LIVE_SCREEN_FILTER].primary = lang::ui(lang::str::live_screen_filter);
-    rows[LIVE_SCREEN_FILTER].value = cc.screen_filter.empty() ? lang::ui(lang::str::live_filter_none) : cc.screen_filter;
-    rows[LIVE_VSYNC].primary = lang::ui(lang::str::live_vsync);
-    rows[LIVE_VSYNC].toggle = cc.v_sync;
-    rows[LIVE_STRETCH].primary = lang::ui(lang::str::live_stretch);
-    rows[LIVE_STRETCH].toggle = cc.stretch_the_display_area;
-    rows[LIVE_VBLANK_RATE].primary = lang::ui(lang::str::live_vblank_rate);
-    rows[LIVE_VBLANK_RATE].value = cc.vblank_rate > 0 ? fmt::format("{} Hz", cc.vblank_rate) : lang::ui(lang::str::live_vblank_screen);
-    rows[LIVE_SURFACE_SYNC].primary = lang::ui(lang::str::live_surface_sync);
-    rows[LIVE_SURFACE_SYNC].toggle = cc.disable_surface_sync;
-    rows[LIVE_AUDIO_VOLUME].primary = lang::ui(lang::str::live_audio_volume);
-    rows[LIVE_AUDIO_VOLUME].value = fmt::format("{}%", cc.audio_volume);
-    rows[LIVE_PERF_OVERLAY].primary = lang::ui(lang::str::live_perf_overlay);
-    rows[LIVE_PERF_OVERLAY].toggle = emuenv.cfg.performance_overlay;
+static std::vector<overlay::list_row> build_live_setting_rows(const EmuEnvState &emuenv) {
+    std::vector<overlay::list_row> rows;
+    for (int setting : shown_live_settings(emuenv))
+        rows.push_back(build_live_setting_row(emuenv, setting));
+    return rows;
+}
 
-    const int detail = std::clamp(emuenv.cfg.performance_overlay_detail, 0,
-        static_cast<int>(detail_names.size()) - 1);
-    rows[LIVE_PERF_DETAIL].primary = lang::ui(lang::str::live_perf_detail);
-    rows[LIVE_PERF_DETAIL].value = lang::ui(detail_names[static_cast<size_t>(detail)]);
-    rows[LIVE_PERF_DETAIL].dimmed = !emuenv.cfg.performance_overlay;
-
-    const int position = std::clamp(emuenv.cfg.performance_overlay_position, 0,
-        static_cast<int>(position_names.size()) - 1);
-    rows[LIVE_PERF_POSITION].primary = lang::ui(lang::str::live_perf_position);
-    rows[LIVE_PERF_POSITION].value = lang::ui(position_names[static_cast<size_t>(position)]);
-    rows[LIVE_PERF_POSITION].dimmed = !emuenv.cfg.performance_overlay;
-
+static std::vector<overlay::list_row> build_live_framegen_rows(const EmuEnvState &emuenv) {
+    std::vector<overlay::list_row> rows;
+    for (int setting : shown_live_framegen_settings(emuenv))
+        rows.push_back(build_live_setting_row(emuenv, setting));
     return rows;
 }
 
@@ -1543,6 +1775,87 @@ static bool adjust_live_setting(EmuEnvState &emuenv, int index, int direction) {
             renderer->set_screen_filter(cc.screen_filter);
         break;
     }
+    case LIVE_FSR_SHARPNESS:
+        // only while the filter is FSR
+        if (cc.screen_filter != "FSR")
+            return false;
+        cc.fsr_sharpness = static_cast<float>(std::clamp(static_cast<int>(std::lround(cc.fsr_sharpness * 10.f)) + direction, 0, 20)) / 10.f;
+        if (renderer)
+            renderer->set_fsr_sharpness(cc.fsr_sharpness);
+        break;
+    case LIVE_LSFG_ENABLED:
+        if (!switch_lsfg_available(emuenv))
+            return false;
+        if (!switch_request_lsfg(emuenv, !switch_lsfg_enabled(emuenv)))
+            return false;
+        cc.switch_lsfg_enabled = switch_lsfg_enabled(emuenv);
+        break;
+    case LIVE_LSFG_MODE:
+        cc.switch_lsfg_mode = cc.switch_lsfg_mode == "fixed" ? "adaptive" : "fixed";
+        renderer::lsfg_config::set_from_config(cc);
+        break;
+    case LIVE_LSFG_MULTIPLIER:
+        cc.switch_lsfg_multiplier = cycle(std::clamp(cc.switch_lsfg_multiplier, 2, 4) - 2, 3) + 2;
+        renderer::lsfg_config::set_from_config(cc);
+        break;
+    case LIVE_LSFG_TARGET_FPS: {
+#ifdef __SWITCH2__
+        static constexpr int targets[] = { 0, 60, 90, 120 };
+#else
+        static constexpr int targets[] = { 0, 60 };
+#endif
+        constexpr int count = static_cast<int>(sizeof(targets) / sizeof(targets[0]));
+        int current = 0;
+        for (int i = 0; i < count; i++)
+            if (cc.switch_lsfg_target_fps == targets[i])
+                current = i;
+        cc.switch_lsfg_target_fps = targets[cycle(current, count)];
+        renderer::lsfg_config::set_from_config(cc);
+        break;
+    }
+    case LIVE_LSFG_FLOW: {
+        static constexpr float flows[] = { 0.25f, 0.5f, 1.0f };
+        const int current = cc.switch_lsfg_flow_scale >= 1.0f ? 2 : cc.switch_lsfg_flow_scale >= 0.5f ? 1
+                                                                                                      : 0;
+        cc.switch_lsfg_flow_scale = flows[cycle(current, 3)];
+        renderer::lsfg_config::set_from_config(cc);
+        break;
+    }
+    case LIVE_LSFG_PERFORMANCE:
+        cc.switch_lsfg_performance = !cc.switch_lsfg_performance;
+        renderer::lsfg_config::set_from_config(cc);
+        break;
+#ifdef __SWITCH2__
+    case LIVE_LSFG_FP16:
+        cc.switch_lsfg_fp16 = !cc.switch_lsfg_fp16;
+        renderer::lsfg_config::set_from_config(cc);
+        break;
+    case LIVE_LSFG_120HZ:
+        cc.switch_lsfg_120hz = !cc.switch_lsfg_120hz;
+        renderer::lsfg_config::set_from_config(cc);
+        break;
+#endif
+    case LIVE_MAKO_SCALER:
+        cc.switch_mako_scaler = !cc.switch_mako_scaler;
+        if (renderer) {
+            renderer->set_mako_scaler(cc.switch_mako_scaler);
+            renderer->async_flip_requested.store(true, std::memory_order_release);
+        }
+        break;
+    case LIVE_MAKO_SHARPNESS:
+        cc.switch_mako_sharpness = std::clamp(cc.switch_mako_sharpness + direction * 5, 0, 100);
+        if (renderer) {
+            renderer->set_mako_sharpness(cc.switch_mako_sharpness);
+            renderer->async_flip_requested.store(true, std::memory_order_release);
+        }
+        break;
+    case LIVE_MAKO_SMAA:
+        cc.switch_mako_smaa = !cc.switch_mako_smaa;
+        if (renderer) {
+            renderer->set_mako_smaa(cc.switch_mako_smaa);
+            renderer->async_flip_requested.store(true, std::memory_order_release);
+        }
+        break;
     case LIVE_VSYNC:
         cc.v_sync = !cc.v_sync;
         if (renderer)
@@ -1626,21 +1939,6 @@ static std::vector<overlay::list_row> build_cheat_rows(EmuEnvState &emuenv, cons
     return rows;
 }
 
-static bool switch_lsfg_available(const EmuEnvState &emuenv) {
-    if (emuenv.backend_renderer == renderer::Backend::Deko3D)
-        return renderer::deko3d::lsfg::is_available();
-    return emuenv.backend_renderer == renderer::Backend::Vulkan && renderer::vulkan::lsfg::is_available();
-}
-
-static bool switch_lsfg_enabled(const EmuEnvState &emuenv) {
-    return emuenv.backend_renderer == renderer::Backend::Deko3D ? renderer::deko3d::lsfg::is_enabled() : renderer::vulkan::lsfg::is_enabled();
-}
-
-static bool switch_request_lsfg(const EmuEnvState &emuenv, const bool enabled) {
-    return emuenv.backend_renderer == renderer::Backend::Deko3D ? renderer::deko3d::lsfg::request_enabled(enabled)
-                                                                : renderer::vulkan::lsfg::request_enabled(enabled);
-}
-
 static std::shared_ptr<overlay::pause_overlay> show_switch_quick_menu(EmuEnvState &emuenv,
     app::AppSessionController &controller, SwitchTouchTracker &touch_tracker, int selection,
     int virtual_mouse) {
@@ -1656,10 +1954,10 @@ static std::shared_ptr<overlay::pause_overlay> show_switch_quick_menu(EmuEnvStat
     if (!menu)
         menu = manager->create<overlay::pause_overlay>();
     menu->visible = true;
-    const bool lsfg_available = switch_lsfg_available(emuenv);
+    const bool fg_menu_available = switch_framegen_menu_available(emuenv);
     menu->set_switch_menu(true, selection,
-        lsfg_available,
-        lsfg_available && switch_lsfg_enabled(emuenv),
+        fg_menu_available,
+        switch_lsfg_available(emuenv) && switch_lsfg_enabled(emuenv),
         virtual_mouse);
     menu->set_switch_menu_cheats(!cheat::snapshot(emuenv.cheat).cheats.empty());
     clear_switch_controller_input(emuenv);
@@ -1972,6 +2270,13 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                 result.action = SwitchFrontendAction::ExitApplication;
                 running = false;
             }
+            // B held on the shader preparation screen (renderer/src/batch.cpp): back to the launcher
+            if (emuenv->renderer && emuenv->renderer->precompile_back_requested.exchange(false, std::memory_order_acq_rel)) {
+                LOG_INFO("Shader preparation: back to the launcher");
+                result.title_id = launch_request.app_path;
+                result.action = SwitchFrontendAction::ReturnToLauncher;
+                running = false;
+            }
 
             if (!running)
                 break;
@@ -2015,7 +2320,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                     quick_menu_open = static_cast<bool>(quick_menu_overlay);
                 }
             } else if (quick_menu_open) {
-                const bool lsfg_available = switch_lsfg_available(*emuenv);
+                const bool fg_menu_available = switch_framegen_menu_available(*emuenv);
                 const bool cheats_available = !cheat::snapshot(emuenv->cheat).cheats.empty();
                 const bool in_list = quick_menu_screen != QuickMenuScreen::Menu;
                 const QuickMenuScreen entry_screen = quick_menu_screen;
@@ -2027,7 +2332,8 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                         return trophy_group_selection < static_cast<int>(trophy_groups.size())
                             ? static_cast<int>(trophy_groups[static_cast<size_t>(trophy_group_selection)].trophies.size())
                             : 0;
-                    case QuickMenuScreen::Settings: return LIVE_SETTING_COUNT;
+                    case QuickMenuScreen::Settings: return static_cast<int>(shown_live_settings(*emuenv).size());
+                    case QuickMenuScreen::FrameGen: return static_cast<int>(shown_live_framegen_settings(*emuenv).size());
                     case QuickMenuScreen::Cheats: return static_cast<int>(cheat_view.cheats.size()) + CHEAT_ROW_FIRST;
                     default: return 0;
                     }
@@ -2048,8 +2354,19 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                 };
                 const auto refresh_settings_rows = [&] {
                     if (quick_menu_overlay) {
+                        auto rows = build_live_setting_rows(*emuenv);
+                        quick_menu_list_selection = rows.empty() ? 0 : std::clamp(quick_menu_list_selection, 0, static_cast<int>(rows.size()) - 1);
                         quick_menu_overlay->set_list(lang::ui(lang::str::quick_settings),
-                            build_live_setting_rows(*emuenv), quick_menu_list_selection);
+                            std::move(rows), quick_menu_list_selection);
+                        quick_menu_overlay->set_list_status(lang::ui(lang::str::live_this_session));
+                    }
+                };
+                const auto refresh_framegen_rows = [&] {
+                    if (quick_menu_overlay) {
+                        auto rows = build_live_framegen_rows(*emuenv);
+                        quick_menu_list_selection = rows.empty() ? 0 : std::clamp(quick_menu_list_selection, 0, static_cast<int>(rows.size()) - 1);
+                        quick_menu_overlay->set_list(lang::ui(lang::str::quick_frame_generation),
+                            std::move(rows), quick_menu_list_selection);
                         quick_menu_overlay->set_list_status(lang::ui(lang::str::live_this_session));
                     }
                 };
@@ -2094,7 +2411,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                             quick_menu_selection = (quick_menu_selection + step
                                                        + overlay::pause_overlay::k_menu_entries)
                                 % overlay::pause_overlay::k_menu_entries;
-                        } while ((quick_menu_selection == QUICK_MENU_FRAME_GEN && !lsfg_available)
+                        } while ((quick_menu_selection == QUICK_MENU_FRAME_GEN && !fg_menu_available)
                             || (quick_menu_selection == QUICK_MENU_CHEATS && !cheats_available));
                         if (quick_menu_overlay)
                             quick_menu_overlay->set_switch_menu_selection(quick_menu_selection);
@@ -2118,6 +2435,13 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                             quick_menu_overlay->set_list(lang::ui(lang::str::quick_trophies),
                                 build_trophy_group_rows(trophy_groups), quick_menu_list_selection);
                         break;
+                    case QuickMenuScreen::FrameGen:
+                        if (quick_menu_overlay)
+                            quick_menu_overlay->set_switch_menu_lsfg(
+                                switch_framegen_menu_available(*emuenv),
+                                switch_lsfg_available(*emuenv) && switch_lsfg_enabled(*emuenv));
+                        back_to_menu();
+                        break;
                     default:
                         back_to_menu();
                         break;
@@ -2134,12 +2458,13 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                         case QUICK_MENU_RESUME:
                             close_menu();
                             break;
-                        case QUICK_MENU_FRAME_GEN: {
-                            if (switch_request_lsfg(*emuenv, !switch_lsfg_enabled(*emuenv)) && quick_menu_overlay)
-                                quick_menu_overlay->set_switch_menu_lsfg(
-                                    switch_lsfg_available(*emuenv), switch_lsfg_enabled(*emuenv));
+                        case QUICK_MENU_FRAME_GEN:
+                            if (!fg_menu_available)
+                                break;
+                            quick_menu_list_selection = 0;
+                            quick_menu_screen = QuickMenuScreen::FrameGen;
+                            refresh_framegen_rows();
                             break;
-                        }
                         case QUICK_MENU_VIRTUAL_MOUSE:
 #ifdef __SWITCH2__
                             // Off, the stick, then the Joy-Con mouse when both Joy-Cons are off the console.
@@ -2227,10 +2552,29 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                     case QuickMenuScreen::TrophyList:
                         break;
 
-                    case QuickMenuScreen::Settings:
-                        adjust_live_setting(*emuenv, quick_menu_list_selection, direction);
+                    case QuickMenuScreen::Settings: {
+                        const auto shown = shown_live_settings(*emuenv);
+                        if (quick_menu_list_selection < 0 || quick_menu_list_selection >= static_cast<int>(shown.size()))
+                            break;
+                        const int setting = shown[static_cast<size_t>(quick_menu_list_selection)];
+                        adjust_live_setting(*emuenv, setting, direction);
                         refresh_settings_rows();
                         break;
+                    }
+
+                    case QuickMenuScreen::FrameGen: {
+                        const auto shown = shown_live_framegen_settings(*emuenv);
+                        if (quick_menu_list_selection < 0 || quick_menu_list_selection >= static_cast<int>(shown.size()))
+                            break;
+                        const int setting = shown[static_cast<size_t>(quick_menu_list_selection)];
+                        adjust_live_setting(*emuenv, setting, direction);
+                        if (setting == LIVE_LSFG_ENABLED && quick_menu_overlay)
+                            quick_menu_overlay->set_switch_menu_lsfg(
+                                switch_framegen_menu_available(*emuenv),
+                                switch_lsfg_available(*emuenv) && switch_lsfg_enabled(*emuenv));
+                        refresh_framegen_rows();
+                        break;
+                    }
 
                     case QuickMenuScreen::Cheats:
                         // Guest threads are suspended by the Menu pause reason, so a cheat going off
@@ -2367,9 +2711,9 @@ int main(int argc, char *argv[]) {
     set_switch_installer_language(ui_language);
     {
         // A page of the overlay font atlas holds 256 neighbouring code points and takes a megabyte for each
-        // font size. The syllables of a Korean text are spread over forty of them, more than the upload buffer
-        // of the renderer takes at once, so Hangul gets pages of its own: first the syllables of the Korean
-        // interface, which then needs one page, then the common ones, for the text of the games.
+        // font size. The syllables of a Korean text are spread over forty of them, so Hangul gets pages of its
+        // own: first the syllables of the Korean interface, which then needs one page, then the common ones,
+        // for the text of the games.
         std::vector<char32_t> hangul = lang::hangul_syllables("ko");
         hangul.insert(hangul.end(), overlay::k_common_hangul.begin(), overlay::k_common_hangul.end());
         overlay::fontmgr::set_compact_glyphs(hangul);
@@ -2436,8 +2780,11 @@ int main(int argc, char *argv[]) {
             if (auto logger = spdlog::default_logger())
                 logger->flush();
 
-            // A successful restart does not return.
+            // A successful restart returns too, and Horizon ends the process moments later
             const Result restart_rc = appletRestartProgram(nullptr, 0);
+            if (R_SUCCEEDED(restart_rc))
+                while (true)
+                    svcSleepThread(86400000000000ULL);
             LOG_WARN("Installer done; RestartProgram returned {}, trying RequestLaunchApplication", log_hex(restart_rc));
 
             const Result request_rc = appletRequestLaunchApplication(0, nullptr);
@@ -2566,11 +2913,14 @@ int main(int argc, char *argv[]) {
             if (auto logger = spdlog::default_logger())
                 logger->flush();
 
-            // This enters an infinite sleep on success while Horizon replaces the
-            // current Application. A return means this command was unavailable;
-            // try the older request-launch API before considering an in-process
-            // hbloader transition.
+            // A successful restart returns too, and Horizon replaces the current
+            // Application moments later: sleep until it does. A failure means this
+            // command was unavailable; try the older request-launch API before
+            // considering an in-process hbloader transition.
             const Result restart_rc = appletRestartProgram(nullptr, 0);
+            if (R_SUCCEEDED(restart_rc))
+                while (true)
+                    svcSleepThread(86400000000000ULL);
             LOG_WARN("RestartProgram returned {}; trying RequestLaunchApplication", log_hex(restart_rc));
 
             const Result request_rc = appletRequestLaunchApplication(0, nullptr);

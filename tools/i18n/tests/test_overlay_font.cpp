@@ -42,11 +42,21 @@ struct Rendered {
     std::vector<uint8_t> pixels; // a copy of the atlas
 };
 
+// A copy of every page of a font's atlas, one after the other, as the renderers upload them.
+static std::vector<uint8_t> atlas_pixels(const font *f) {
+    const size3u dims = f->get_glyph_data_dimensions();
+    const size_t page = static_cast<size_t>(dims.width) * dims.height;
+    std::vector<uint8_t> pixels(page * dims.depth);
+    for (uint32_t index = 0; index < dims.depth; index++)
+        std::copy_n(f->get_glyph_page(index), page, pixels.data() + page * index);
+    return pixels;
+}
+
 static Rendered render(font *f, const std::u32string &text) {
     Rendered result;
     result.quads = f->render_text(text.c_str());
     result.atlas = f->get_glyph_data_dimensions();
-    result.pixels = f->get_glyph_data();
+    result.pixels = atlas_pixels(f);
     return result;
 }
 
@@ -211,7 +221,7 @@ int main(int argc, char **argv) {
     if (!pictures.empty()) {
         font *f = fontmgr::get("Arial", 14);
         const auto dims = f->get_glyph_data_dimensions();
-        const auto &data = f->get_glyph_data();
+        const auto data = atlas_pixels(f);
         float x = 0, y = 0; const auto quad = f->get_char(interface_syllables.front(), x, y);
         const int layer = static_cast<int>(std::floor(quad.t0));
         write_pgm((pictures + "overlay_compact_page.pgm").c_str(), data.data() + static_cast<size_t>(layer) * dims.width * dims.height, dims.width, dims.height);
@@ -260,7 +270,7 @@ int main(int argc, char **argv) {
         font *f = fontmgr::get("Arial", 20);
         render(f, every);
         const auto dims = f->get_glyph_data_dimensions();
-        write_pgm((pictures + "overlay_compact_page_full.pgm").c_str(), f->get_glyph_data().data(), dims.width, dims.height);
+        write_pgm((pictures + "overlay_compact_page_full.pgm").c_str(), atlas_pixels(f).data(), dims.width, dims.height);
     }
 
     // The same text on ordinary pages, at the smallest and the largest size that were kept

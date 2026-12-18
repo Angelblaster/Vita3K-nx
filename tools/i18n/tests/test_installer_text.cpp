@@ -111,6 +111,12 @@ int main(int argc, char **argv) {
     expect("Firmware: PSP2UPDAT.PUP", "펌웨어: PSP2UPDAT.PUP");
     expect("FAILED", "실패");
     expect("OK (3.74)", "완료 (3.74)");
+    // Welcome Park (1.5.2)
+    expect("Decrypting Welcome Park from PS Vita firmware", "PS Vita 펌웨어에서 Welcome Park 복호화 중");
+    expect("OK (license saved; install PS Vita firmware to unlock Welcome Park)",
+        "완료 (라이선스를 저장했습니다. Welcome Park를 쓰려면 PS Vita 펌웨어를 설치하세요)");
+    expect("FAILED: could not decrypt Welcome Park with this license", "실패: 이 라이선스로 Welcome Park를 복호화하지 못했습니다");
+    expect("OK: Welcome Park", "완료: Welcome Park");
     expect("License: work.bin", "라이선스: work.bin");
     expect("OK", "완료");
     expect("FAILED (invalid license or storage error)", "실패 (라이선스가 올바르지 않거나 저장 장치 오류)");

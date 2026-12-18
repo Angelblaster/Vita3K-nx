@@ -55,6 +55,7 @@ constexpr Rule k_korean[] = {
     { "Cleaning up extracted files", "압축을 푼 파일 정리 중" },
     { "Package: {} (decrypting, please wait)", "패키지: {0} (복호화 중입니다. 잠시 기다려 주세요)" },
     { "Folder: {}", "폴더: {0}" },
+    { "Decrypting {} from PS Vita firmware", "PS Vita 펌웨어에서 {0} 복호화 중" },
     { "Decrypting: {}", "복호화 중: {0}" },
     { "Installing: {}", "설치 중: {0}" },
     { "Copying: {}", "복사 중: {0}" },
@@ -67,6 +68,7 @@ constexpr Rule k_korean[] = {
     // results
     { "OK", "완료" },
     { "OK: {}", "완료: {0}" },
+    { "OK (license saved; install PS Vita firmware to unlock Welcome Park)", "완료 (라이선스를 저장했습니다. Welcome Park를 쓰려면 PS Vita 펌웨어를 설치하세요)" },
     { "OK ({})", "완료 ({0})" },
     { "FAILED", "실패" },
     { "FAILED (see the log)", "실패 (로그를 확인하세요)" },
@@ -88,6 +90,7 @@ constexpr Rule k_korean[] = {
         "실패: {0} 파일만 들어 있습니다. 게임 .zip에는 앱 폴더, .pkg 또는 .vpk가 들어 있어야 합니다." },
     { "FAILED: {} did not land in ux0/app/{}", "실패: {0} - ux0/app/{1}에 설치되지 않았습니다" },
     { "FAILED: {} - install the game before its update", "실패: {0} - 업데이트보다 게임을 먼저 설치하세요" },
+    { "FAILED: could not decrypt Welcome Park with this license", "실패: 이 라이선스로 Welcome Park를 복호화하지 못했습니다" },
     { "FAILED: cannot write {}", "실패: {0}에 쓸 수 없습니다" },
     { "FAILED: could not unpack {}", "실패: {0}의 압축을 풀지 못했습니다" },
     { "SKIPPED: kept the installed copy", "건너뜀: 설치된 항목을 그대로 두었습니다" },

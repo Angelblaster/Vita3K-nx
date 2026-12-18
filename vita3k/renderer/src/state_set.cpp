@@ -39,7 +39,9 @@
 
 #include <config/state.h>
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 
 namespace renderer {
 COMMAND_SET_STATE(region_clip) {
@@ -55,16 +57,30 @@ COMMAND_SET_STATE(region_clip) {
     else if (!has_msaa && has_downscale)
         factor = 1;
 
-    const uint32_t xMin = helper.pop<uint32_t>() * factor;
-    const uint32_t xMax = helper.pop<uint32_t>() * factor;
-    const uint32_t yMin = helper.pop<uint32_t>() * factor;
-    const uint32_t yMax = helper.pop<uint32_t>() * factor;
+    const uint32_t raw_xMin = helper.pop<uint32_t>();
+    const uint32_t raw_xMax = helper.pop<uint32_t>();
+    const uint32_t raw_yMin = helper.pop<uint32_t>();
+    const uint32_t raw_yMax = helper.pop<uint32_t>();
 
-    render_context->record.region_clip_min.x = static_cast<SceInt>(align_down(xMin, SCE_GXM_TILE_SIZEX));
-    render_context->record.region_clip_min.y = static_cast<SceInt>(align_down(yMin, SCE_GXM_TILE_SIZEY));
-    // borders are inclusive
-    render_context->record.region_clip_max.x = static_cast<SceInt>(align(xMax, SCE_GXM_TILE_SIZEX)) - 1;
-    render_context->record.region_clip_max.y = static_cast<SceInt>(align(yMax, SCE_GXM_TILE_SIZEY)) - 1;
+    // borders are inclusive; treat inverted bounds or UINT32_MAX (e.g. width == 0 underflow) as empty
+    if (raw_xMax < raw_xMin || raw_xMax == UINT32_MAX) {
+        render_context->record.region_clip_min.x = 0;
+        render_context->record.region_clip_max.x = -1;
+    } else {
+        const uint64_t xMin = static_cast<uint64_t>(raw_xMin) * factor;
+        const uint64_t xMax_excl = (static_cast<uint64_t>(raw_xMax) + 1) * factor;
+        render_context->record.region_clip_min.x = static_cast<SceInt>(align_down(xMin, static_cast<uint64_t>(SCE_GXM_TILE_SIZEX)));
+        render_context->record.region_clip_max.x = static_cast<SceInt>(std::min<uint64_t>(align(xMax_excl, static_cast<uint64_t>(SCE_GXM_TILE_SIZEX)) - 1, INT32_MAX));
+    }
+    if (raw_yMax < raw_yMin || raw_yMax == UINT32_MAX) {
+        render_context->record.region_clip_min.y = 0;
+        render_context->record.region_clip_max.y = -1;
+    } else {
+        const uint64_t yMin = static_cast<uint64_t>(raw_yMin) * factor;
+        const uint64_t yMax_excl = (static_cast<uint64_t>(raw_yMax) + 1) * factor;
+        render_context->record.region_clip_min.y = static_cast<SceInt>(align_down(yMin, static_cast<uint64_t>(SCE_GXM_TILE_SIZEY)));
+        render_context->record.region_clip_max.y = static_cast<SceInt>(std::min<uint64_t>(align(yMax_excl, static_cast<uint64_t>(SCE_GXM_TILE_SIZEY)) - 1, INT32_MAX));
+    }
 
     switch (renderer.current_backend) {
     case Backend::OpenGL:
@@ -93,21 +109,35 @@ COMMAND_SET_STATE(program) {
     const bool is_fragment = helper.pop<bool>();
 
     if (is_fragment) {
+        const bool was_maskupdate = render_context->record.is_maskupdate;
         render_context->record.fragment_program = program.cast<SceGxmFragmentProgram>();
         const SceGxmFragmentProgram *gxm_program = render_context->record.fragment_program.get(mem);
         render_context->record.fragment_program_hash = gxm_program->renderer_data->hash;
         render_context->record.is_maskupdate = gxm_program->is_maskupdate;
+        const bool left_maskupdate = was_maskupdate && !render_context->record.is_maskupdate;
 
         switch (renderer.current_backend) {
         case Backend::OpenGL:
             gl::sync_blending(render_context->record, renderer.features, mem);
+            if (left_maskupdate) {
+                gl::sync_stencil_func(render_context->record, false);
+                gl::sync_stencil_func(render_context->record, true);
+            }
             break;
 
         case Backend::Vulkan:
+            if (left_maskupdate) {
+                vulkan::sync_stencil_func(*static_cast<vulkan::VKContext *>(render_context), false);
+                vulkan::sync_stencil_func(*static_cast<vulkan::VKContext *>(render_context), true);
+            }
             break;
 
 #ifdef __SWITCH__
         case Backend::Deko3D:
+            if (left_maskupdate) {
+                deko3d::sync_stencil_func(*static_cast<deko3d::DKContext *>(render_context), false);
+                deko3d::sync_stencil_func(*static_cast<deko3d::DKContext *>(render_context), true);
+            }
             break;
 #endif
 
@@ -169,9 +199,17 @@ COMMAND_SET_STATE(uniform_buffer) {
     }
 }
 
+COMMAND_SET_STATE(uniform_ring) {
+    TRACY_FUNC_COMMANDS_SET_STATE(uniform_ring);
+    const bool is_fragment = helper.pop<bool>();
+    const uint32_t position = helper.pop<uint32_t>();
+    render_context->uniform_rings[is_fragment].read.store(position, std::memory_order_release);
+}
+
 COMMAND_SET_STATE(viewport) {
     TRACY_FUNC_COMMANDS_SET_STATE(viewport);
     const bool flat = helper.pop<bool>();
+    const bool previous_flat = render_context->record.viewport_flat;
     render_context->record.viewport_flat = flat;
 
     const float previous_flip_y = render_context->record.viewport_flip[1];
@@ -242,6 +280,28 @@ COMMAND_SET_STATE(viewport) {
 #ifdef __SWITCH__
         case Backend::Deko3D:
             deko3d::sync_viewport_flat(*static_cast<deko3d::DKContext *>(render_context));
+            break;
+#endif
+
+        default:
+            REPORT_MISSING(renderer.current_backend);
+            break;
+        }
+    }
+
+    if (previous_flat != flat && render_context->record.cull_mode != SCE_GXM_CULL_NONE) {
+        switch (renderer.current_backend) {
+        case Backend::OpenGL:
+            gl::sync_cull(render_context->record);
+            break;
+
+        case Backend::Vulkan:
+            vulkan::refresh_pipeline(*reinterpret_cast<vulkan::VKContext *>(render_context));
+            break;
+
+#ifdef __SWITCH__
+        case Backend::Deko3D:
+            deko3d::refresh_pipeline(*static_cast<deko3d::DKContext *>(render_context));
             break;
 #endif
 
@@ -452,8 +512,6 @@ COMMAND_SET_STATE(stencil_func) {
             render_context->record.writing_mask = 0.0f;
         } else if (stencil_state_op.func == SCE_GXM_STENCIL_FUNC_ALWAYS) {
             render_context->record.writing_mask = 1.0f;
-        } else {
-            assert(false);
         }
         return;
     }
@@ -691,6 +749,7 @@ COMMAND(handle_set_state) {
         set(GXMState::FragmentProgramEnable, cmd_set_state_fragment_program_enable);
         set(GXMState::VisibilityBuffer, cmd_set_state_visibility_buffer);
         set(GXMState::VisibilityIndex, cmd_set_state_visibility_index);
+        set(GXMState::UniformRing, cmd_set_state_uniform_ring);
         return result;
     }();
 

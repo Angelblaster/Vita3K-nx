@@ -69,7 +69,12 @@ constexpr Address USER_CDRAM_BASE = 0x60000000;
 constexpr Address USER_CDIALOG_UNCACHED_BASE = 0x68000000;
 constexpr Address USER_UNCACHED_BASE = 0x70000000;
 constexpr Address USER_MAIN_BASE = 0x80000000;
+#ifdef VITA3K_IDENTITY_MEMORY
+// Guest memory ends at 0xC0000000 (mem.cpp), and the search for a free range only goes up
+constexpr Address USER_CDIALOG_BASE = USER_MAIN_BASE;
+#else
 constexpr Address USER_CDIALOG_BASE = 0xD0000000;
+#endif
 
 // The physical memory a block's pages come from
 enum class PhyMemPart {
@@ -100,11 +105,12 @@ constexpr SceUInt32 SCE_KERNEL_MEMORY_TYPE_NORMAL = 0xD0;
 // A memory block that guest code refers to by UID
 class MemBlock final : public WithClass<MemBlock, DLink> {
 public:
-    MemBlock(const char *name, SceKernelMemBlockType type, Address vbase, SceSize size)
+    MemBlock(const char *name, SceKernelMemBlockType type, Address vbase, SceSize size, bool owned = true)
         : WithClass(name)
         , type(type)
         , vbase(vbase)
-        , size(size) {}
+        , size(size)
+        , owned(owned) {}
 
     // Returns what the info calls report.
     SceKernelMemBlockInfo info() const;
@@ -112,6 +118,8 @@ public:
     const SceKernelMemBlockType type;
     const Address vbase;
     const SceSize size;
+    // Whether the app allocated this block through SceSysmem (counted in part_used and freeable by it)
+    const bool owned;
 };
 
 using MemBlockRef = Ref<MemBlock>;
@@ -154,5 +162,10 @@ void count_block(SysmemState &state, SceKernelMemBlockType type, SceSSize size);
 // Adds a block of the type at base to the blocks and the kernel objects and counts it in its
 // partition's free size, with the state's mutex held. Returns its UID.
 SceUID add_block(KernelState &kernel, SysmemState &state, const char *name, SceKernelMemBlockType type, Address base, SceSize size);
+// Adds a system-owned block (module segment, thread stack, system font) without counting it
+// against the app's memory budget, with the state's mutex held. Returns its UID.
+SceUID add_system_block(KernelState &kernel, SysmemState &state, const char *name, SceKernelMemBlockType type, Address base, SceSize size);
+// Removes a system-owned block previously added with add_system_block, with the state's mutex held.
+void remove_system_block(KernelState &kernel, SysmemState &state, SceUID uid);
 // Finds the block with this UID. Returns 0, INVALID_UID, or INVALID_UID_CLASS for another class or a thread.
 SceInt32 find_block(KernelState &kernel, SceUID uid, MemBlockRef &block);

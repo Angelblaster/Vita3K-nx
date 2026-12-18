@@ -170,6 +170,9 @@
   "switch.quick_menu.unavailable": {
     "message": "사용 불가"
   },
+  "switch.quick_menu.on": {
+    "message": "켜짐"
+  },
   "switch.quick_menu.joycon_mouse": {
     "message": "Joy-Con 마우스"
   },
@@ -278,6 +281,45 @@
   "switch.settings.position_bottom_right": {
     "message": "오른쪽 아래"
   },
+  "switch.settings.fsr_sharpness": {
+    "message": "FSR 선명도"
+  },
+  "switch.settings.lsfg_mode": {
+    "message": "모드"
+  },
+  "switch.settings.lsfg_fixed": {
+    "message": "고정"
+  },
+  "switch.settings.lsfg_adaptive": {
+    "message": "적응형"
+  },
+  "switch.settings.lsfg_multiplier": {
+    "message": "배수"
+  },
+  "switch.settings.lsfg_target": {
+    "message": "적응형 목표"
+  },
+  "switch.settings.auto": {
+    "message": "자동"
+  },
+  "switch.settings.lsfg_flow": {
+    "message": "플로 해상도"
+  },
+  "switch.settings.lsfg_performance": {
+    "message": "성능 모드"
+  },
+  "switch.settings.lsfg_fp16": {
+    "message": "반정밀도 FP16"
+  },
+  "switch.settings.lsfg_120hz": {
+    "message": "120Hz TV 모드"
+  },
+  "switch.settings.mako_scaler": {
+    "message": "MAKO 스케일러"
+  },
+  "switch.settings.mako_sharpness": {
+    "message": "MAKO 선명도"
+  },
   "switch.cheats.enable": {
     "message": "치트 사용"
   },
@@ -301,5 +343,11 @@
   },
   "switch.cheats.saved": {
     "message": "저장됨"
+  },
+  "overlay.hold_to_play_now": {
+    "message": "길게 눌러 바로 시작"
+  },
+  "overlay.hold_to_go_back": {
+    "message": "길게 눌러 돌아가기"
   }
 }

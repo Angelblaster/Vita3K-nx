@@ -40,6 +40,10 @@ bool design_biquad(const SceNgsParamFilter &band, const int32_t sample_rate, Biq
     const float f0 = sanitised(band.fFrequency, 10.0f, 0.49f * fs, 1000.0f);
     const float q = sanitised(band.fResonance, 0.05f, 40.0f, 0.7071f);
     const float gain_db = sanitised(band.fGain, -48.0f, 48.0f, 0.0f);
+    if ((band.eFilterMode == SCE_NGS_FILTER_PEAK || band.eFilterMode == SCE_NGS_FILTER_HIGHSHELF
+            || band.eFilterMode == SCE_NGS_FILTER_LOWSHELF)
+        && std::fabs(gain_db) < 1.0e-4f)
+        return false;
     const float w0 = 2.0f * pi * f0 / fs;
     const float cw = std::cos(w0);
     const float sw = std::sin(w0);
@@ -169,7 +173,8 @@ BiquadUse classify_biquad(const SceNgsParamCoEff &raw, BiquadCoefficients &coeff
         return BiquadUse::Invalid;
     if (raw.fB0 == 0.0f && raw.fB1 == 0.0f && raw.fB2 == 0.0f)
         return BiquadUse::Silence;
-    if (raw.fB0 == 1.0f && raw.fB1 == 0.0f && raw.fB2 == 0.0f && raw.fA1 == 0.0f && raw.fA2 == 0.0f)
+    if (std::fabs(raw.fB0 - 1.0f) <= 1.0e-5f && std::fabs(raw.fB1 - raw.fA1) <= 1.0e-5f
+        && std::fabs(raw.fB2 - raw.fA2) <= 1.0e-5f)
         return BiquadUse::Identity;
     coefficients = { raw.fB0, raw.fB1, raw.fB2, raw.fA1, raw.fA2 };
     return BiquadUse::Apply;
@@ -236,6 +241,22 @@ void share_main_signal(ModuleData &data) {
     }
 }
 
+void publish_main_signal(ModuleData &data, const float *input, float *output) {
+    Voice *voice = data.parent;
+    const uint8_t *const old_input = reinterpret_cast<const uint8_t *>(input);
+    uint8_t *const new_output = reinterpret_cast<uint8_t *>(output);
+    const uint32_t outputs = std::min<uint32_t>(voice->rack->vdef ? voice->rack->vdef->output_count : 1, MAX_VOICE_OUTPUT);
+    bool redirected = false;
+    for (uint32_t out = 0; out < outputs; out++) {
+        if (voice->products[out].data == old_input) {
+            voice->products[out].data = new_output;
+            redirected = true;
+        }
+    }
+    if (!redirected)
+        voice->products[0].data = new_output;
+}
+
 void FilterModule::on_state_change(const MemState &mem, ModuleData &data, const VoiceState previous) {
     if (data.parent->state == VOICE_STATE_ACTIVE && previous == VOICE_STATE_AVAILABLE) {
         FilterLogicalState *logical = data.get_logical_state<FilterLogicalState>();
@@ -244,16 +265,12 @@ void FilterModule::on_state_change(const MemState &mem, ModuleData &data, const 
     }
 }
 
-bool FilterModule::process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
-    share_main_signal(data);
-
+bool FilterModule::sync_params(const MemState &mem, ModuleData &data) {
     FilterLogicalState *logical = data.get_logical_state<FilterLogicalState>();
     const SceNgsParamsDescriptor *desc = data.get_parameters<SceNgsParamsDescriptor>(mem);
     const bool coefficient_form = desc && desc->id == SCE_NGS_FILTER_PARAMS_COEFF_STRUCT_ID;
-    if (data.is_bypassed || !desc || (!coefficient_form && desc->id != SCE_NGS_FILTER_PARAMS_STRUCT_ID)) {
-        logical->processed_last_tick = false;
+    if (data.is_bypassed || !desc || (!coefficient_form && desc->id != SCE_NGS_FILTER_PARAMS_STRUCT_ID))
         return false;
-    }
 
     const size_t size = coefficient_form ? sizeof(SceNgsFilterParamsCoEff) : sizeof(SceNgsFilterParams);
     if (!logical->have_params || std::memcmp(logical->last_params.data(), desc, size) != 0) {
@@ -268,7 +285,19 @@ bool FilterModule::process(KernelState &kern, const MemState &mem, const SceUID 
             logical->active = design_biquad(band, data.parent->rack->system->sample_rate, logical->coefficients);
         }
     }
-    if (!logical->active) {
+    return logical->active;
+}
+
+bool FilterModule::process(KernelState &kern, const MemState &mem, const SceUID thread_id, ModuleData &data, std::unique_lock<std::recursive_mutex> &scheduler_lock, std::unique_lock<std::mutex> &voice_lock) {
+    FilterLogicalState *logical = data.get_logical_state<FilterLogicalState>();
+    if (data.hw_state().tick_use_hw) {
+        logical->processed_last_tick = false;
+        return false;
+    }
+
+    share_main_signal(data);
+
+    if (!sync_params(mem, data)) {
         logical->processed_last_tick = false;
         return false;
     }
@@ -293,7 +322,7 @@ bool FilterModule::process(KernelState &kern, const MemState &mem, const SceUID 
     if (send >= 0)
         data.parent->products[send].data = reinterpret_cast<uint8_t *>(output);
     else
-        std::memcpy(input, output, bytes);
+        publish_main_signal(data, input, output);
     return false;
 }
 } // namespace ngs

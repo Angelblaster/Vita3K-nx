@@ -38,13 +38,13 @@ TRANSLATING_CALLS = {
     'choicePanel', 'showHelpCard', 'promptTextAdvanced',
 }
 
-FORMAT_SPEC = re.compile(r'%(?:%|[-+ 0#]*\d*(?:\.\d+)?(?:hh|h|ll|l|z|j|t)?[diouxXeEfgGcsp])')
+FORMAT_SPEC = re.compile(r'%(?:%|[-+0#]*\d*(?:\.\d+)?(?:hh|h|ll|l|z|j|t)?[diouxXeEfgGcsp])')
 UNITS = re.compile(r'\b(?:MB/s|MiB|GiB|MB|GB|Hz)\b')
 
-# The help card: seven lines of the 26 px font in 920 px (showHelpCard in main.cpp)
-HELP_LINES = 7
-HELP_WIDTH = 920
-HELP_FONT = 26
+# The help card: twelve lines of the 20 px font in a popup of 800 px with 28 px insets (showHelpCard in main.cpp)
+HELP_LINES = 12
+HELP_WIDTH = 800 - 2 * 28
+HELP_FONT = 20
 
 
 def looks_like_text(value):
@@ -52,6 +52,8 @@ def looks_like_text(value):
     if not re.search(r'[A-Za-z]{2,}', value):
         return False
     if re.match(r'https?://|sdmc:|romfs:', value):
+        return False
+    if re.search(r'<[a-z/]|viewBox|stroke-|\b[a-z-]+="', value):         # markup: the icons of ui_kit.cpp
         return False
     if re.fullmatch(r'[A-Z][A-Za-z0-9]*/[A-Za-z0-9]*', value):          # a key of launcher.ini
         return False

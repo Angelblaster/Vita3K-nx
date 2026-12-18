@@ -40,7 +40,7 @@
 namespace renderer {
 
 void State::set_fsr_sharpness(float sharpness) {
-    fsr_sharpness.store(std::isfinite(sharpness) ? std::clamp(sharpness, 0.0f, 2.0f) : 0.2f, std::memory_order_relaxed);
+    fsr_sharpness.store(std::isfinite(sharpness) ? std::clamp(sharpness, 0.0f, 2.0f) : 0.8f, std::memory_order_relaxed);
 }
 
 // The higher on this list the higher the priority of input
@@ -123,7 +123,7 @@ void State::update_overlays() {
         perf->set_fps_data(perf_overlay.fps, perf_overlay.avg_fps, perf_overlay.min_fps,
             perf_overlay.max_fps, perf_overlay.ms_per_frame,
             perf_overlay.fps_values.data(), perf_overlay.fps_values_count,
-            perf_overlay.current_fps_offset);
+            perf_overlay.current_fps_offset, perf_overlay.shown_fps);
     } else {
         auto perf = overlay_manager->get<overlay::perf_overlay>();
         if (perf)
@@ -189,7 +189,7 @@ void State::update_overlays() {
             perf->set_fps_data(perf_overlay.fps, perf_overlay.avg_fps, perf_overlay.min_fps,
                 perf_overlay.max_fps, perf_overlay.ms_per_frame,
                 perf_overlay.fps_values.data(), perf_overlay.fps_values_count,
-                perf_overlay.current_fps_offset);
+                perf_overlay.current_fps_offset, perf_overlay.shown_fps);
         } else {
             auto perf = overlay_manager->get<overlay::perf_overlay>();
             if (perf)

@@ -78,14 +78,22 @@ struct Config {
         int preempt_on_wake_us = 1000;
         int guest_cores = 3;
         bool switch_lsfg_enabled = false;
+        std::string switch_lsfg_mode = "adaptive";
+        int switch_lsfg_multiplier = 2;
+        int switch_lsfg_target_fps = 0;
         float switch_lsfg_flow_scale = VITA3K_DEFAULT_LSFG_FLOW_SCALE;
         bool switch_lsfg_performance = true;
+        bool switch_lsfg_fp16 = false;
         bool switch_lsfg_120hz = false;
+        bool switch_mako_scaler = false;
+        int switch_mako_sharpness = 50;
+        bool switch_mako_smaa = false;
         int modules_mode = ModulesMode::AUTOMATIC;
         std::vector<std::string> lle_modules = {};
         std::string audio_backend = "SDL";
         int audio_volume = 100;
         bool ngs_enable = true;
+        bool ngs_hw_mixer = true;
         bool pstv_mode = false;
         std::string backend_renderer = VITA3K_DEFAULT_RENDERER;
         int gpu_idx = 0;
@@ -95,9 +103,12 @@ struct Config {
         bool high_accuracy = false;
         bool force_full_precision = false;
         float resolution_multiplier = 1.0f;
+        // The Switch docked (resolution_multiplier is handheld): 4/3, 1280 x 725, the TV's 720p.
+        float docked_resolution_multiplier = 1.3333334f;
         bool disable_surface_sync = false;
+        int surface_sync_max_pixels = 0;
         std::string screen_filter = "Bilinear";
-        float fsr_sharpness = 0.2f;
+        float fsr_sharpness = 0.8f;
         std::string memory_mapping = "double-buffer";
         bool v_sync = true;
         int anisotropic_filtering = 1;
@@ -107,6 +118,7 @@ struct Config {
         bool export_as_png = false;
         int vblank_rate = 60;
         bool shader_cache = true;
+        bool shader_prepare = true;
         bool spirv_shader = VITA3K_DEFAULT_SPIRV_SHADER;
         bool texture_cache = true;
         bool stretch_the_display_area = false;
@@ -114,6 +126,16 @@ struct Config {
         int file_loading_delay = 0;
         bool psn_signed_in = false;
         bool netcheck_offline = false;
+        // Switch buttons: A and B trade places, and L/R with ZL/ZR (a game whose
+        // main triggers are L and R plays them on ZL/ZR).
+        bool switch_swap_ab = false;
+        bool switch_swap_shoulders = false;
+        // The Vita's rear touchpad: "rear" (ZL, ZR and the stick clicks tap four
+        // spots on it), "zl"/"zr" (the touchscreen is the rear pad while that
+        // trigger is held), "screen" (the touchscreen is the rear pad all the time),
+        // "stick" (while ZL is held, a finger on the rear pad that the right stick
+        // drags: for docked play), "custom".
+        std::string switch_rear_touchpad = "rear";
         int sys_button = static_cast<int>(SCE_SYSTEM_PARAM_ENTER_BUTTON_CROSS);
         int sys_lang = static_cast<int>(SCE_SYSTEM_PARAM_LANG_ENGLISH_US);
         int sys_date_format = static_cast<int>(SCE_SYSTEM_PARAM_DATE_FORMAT_MMDDYYYY);

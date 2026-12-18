@@ -38,15 +38,11 @@
 // keywords.h must be after tracy.h for msvc compiler
 #include <util/keywords.h>
 
-extern "C" {
-#include <libswscale/swscale.h>
-}
-
 namespace renderer {
 
 template <typename T, SceGxmTransferColorKeyMode mode, SceGxmTransferType src_type, SceGxmTransferType dst_type>
-static void perform_transfer_copy_impl(MemState &mem, const SceGxmTransferImage &src, const SceGxmTransferImage &dst, uint32_t key_value, uint32_t key_mask, const T *source_data = nullptr) {
-    const uint8_t *src_ptr = source_data ? reinterpret_cast<const uint8_t *>(source_data) : src.address.cast<uint8_t>().get(mem);
+static void perform_transfer_copy_impl(MemState &mem, const SceGxmTransferImage &src, const SceGxmTransferImage &dst, uint32_t key_value, uint32_t key_mask, const uint8_t *source_data = nullptr) {
+    const uint8_t *src_ptr = source_data ? source_data : src.address.cast<uint8_t>().get(mem);
     uint8_t *dst_ptr = dst.address.cast<uint8_t>().get(mem);
 
     if (src.width == 0 || src.height == 0)
@@ -150,7 +146,7 @@ static void perform_transfer_copy_impl(MemState &mem, const SceGxmTransferImage 
 }
 
 template <typename T, SceGxmTransferColorKeyMode mode, SceGxmTransferType src_type>
-static void perform_transfer_copy_dst_type(MemState &mem, const SceGxmTransferImage &src, const SceGxmTransferImage &dst, SceGxmTransferType dst_type, uint32_t key_value, uint32_t key_mask, const T *source_data = nullptr) {
+static void perform_transfer_copy_dst_type(MemState &mem, const SceGxmTransferImage &src, const SceGxmTransferImage &dst, SceGxmTransferType dst_type, uint32_t key_value, uint32_t key_mask, const uint8_t *source_data = nullptr) {
     switch (dst_type) {
     case SCE_GXM_TRANSFER_LINEAR:
         perform_transfer_copy_impl<T, mode, src_type, SCE_GXM_TRANSFER_LINEAR>(mem, src, dst, key_value, key_mask, source_data);
@@ -168,7 +164,7 @@ static void perform_transfer_copy_dst_type(MemState &mem, const SceGxmTransferIm
 }
 
 template <typename T, SceGxmTransferColorKeyMode mode>
-static void perform_transfer_copy_src_type(MemState &mem, const SceGxmTransferImage &src, const SceGxmTransferImage &dst, SceGxmTransferType src_type, SceGxmTransferType dst_type, uint32_t key_value, uint32_t key_mask, const T *source_data = nullptr) {
+static void perform_transfer_copy_src_type(MemState &mem, const SceGxmTransferImage &src, const SceGxmTransferImage &dst, SceGxmTransferType src_type, SceGxmTransferType dst_type, uint32_t key_value, uint32_t key_mask, const uint8_t *source_data = nullptr) {
     switch (src_type) {
     case SCE_GXM_TRANSFER_LINEAR:
         perform_transfer_copy_dst_type<T, mode, SCE_GXM_TRANSFER_LINEAR>(mem, src, dst, dst_type, key_value, key_mask, source_data);
@@ -186,7 +182,7 @@ static void perform_transfer_copy_src_type(MemState &mem, const SceGxmTransferIm
 }
 
 template <typename T>
-static void perform_transfer_copy_mode(MemState &mem, const SceGxmTransferImage &src, const SceGxmTransferImage &dst, SceGxmTransferType src_type, SceGxmTransferType dst_type, uint32_t key_value, uint32_t key_mask, SceGxmTransferColorKeyMode mode, const T *source_data = nullptr) {
+static void perform_transfer_copy_mode(MemState &mem, const SceGxmTransferImage &src, const SceGxmTransferImage &dst, SceGxmTransferType src_type, SceGxmTransferType dst_type, uint32_t key_value, uint32_t key_mask, SceGxmTransferColorKeyMode mode, const uint8_t *source_data = nullptr) {
     switch (mode) {
     case SCE_GXM_TRANSFER_COLORKEY_NONE:
         perform_transfer_copy_src_type<T, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, src, dst, src_type, dst_type, key_value, key_mask, source_data);
@@ -240,37 +236,7 @@ COMMAND(handle_transfer_copy) {
         LOG_ERROR_ONCE("Transfer copy with non-zero key mask not handled for format 0x{:0X}", fmt::underlying(src_fmt));
     }
 
-    if (renderer.current_backend == Backend::Vulkan && renderer.disable_surface_sync
-        && src_type == SCE_GXM_TRANSFER_LINEAR && dst_type == SCE_GXM_TRANSFER_LINEAR) {
-        auto &cache = static_cast<vulkan::VKState &>(renderer).surface_cache;
-        if (const auto *source = cache.prepare_color_transfer(images[0], images[1], colorKeyMode)) {
-            if (src_fmt == SCE_GXM_TRANSFER_FORMAT_U8_R)
-                perform_transfer_copy_src_type<uint8_t, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, images[0], images[1], src_type, dst_type,
-                    colorKeyValue, colorKeyMask, source);
-            else
-                perform_transfer_copy_mode<uint32_t>(mem, images[0], images[1], src_type, dst_type,
-                    colorKeyValue, colorKeyMask, colorKeyMode, reinterpret_cast<const uint32_t *>(source));
-            return;
-        }
-    }
-
-#ifdef __SWITCH__
-    if (renderer.current_backend == Backend::Deko3D && renderer.disable_surface_sync
-        && src_type == SCE_GXM_TRANSFER_LINEAR && dst_type == SCE_GXM_TRANSFER_LINEAR) {
-        auto &cache = static_cast<deko3d::DKState &>(renderer).surface_cache;
-        if (const auto *source = cache.prepare_color_transfer(images[0], images[1], colorKeyMode)) {
-            if (src_fmt == SCE_GXM_TRANSFER_FORMAT_U8_R)
-                perform_transfer_copy_src_type<uint8_t, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, images[0], images[1], src_type, dst_type,
-                    colorKeyValue, colorKeyMask, source);
-            else
-                perform_transfer_copy_mode<uint32_t>(mem, images[0], images[1], src_type, dst_type,
-                    colorKeyValue, colorKeyMask, colorKeyMode, reinterpret_cast<const uint32_t *>(source));
-            return;
-        }
-    }
-#endif
-
-    vulkan::CallbackRequestFunction copy_operation = [=, &mem]() {
+    auto run_copy = [=, &mem](const uint8_t *source_data) {
         const SceGxmTransferImage &src = images[0];
         const SceGxmTransferImage &dst = images[1];
 
@@ -280,24 +246,48 @@ COMMAND(handle_transfer_copy) {
         // use a specialized function for each type (more optimized)
         switch (bpp) {
         case 8:
-            perform_transfer_copy_src_type<uint8_t, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, src, dst, src_type, dst_type, colorKeyValue, colorKeyMask);
+            perform_transfer_copy_src_type<uint8_t, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, src, dst, src_type, dst_type, colorKeyValue, colorKeyMask, source_data);
             break;
         case 16:
-            perform_transfer_copy_src_type<uint16_t, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, src, dst, src_type, dst_type, colorKeyValue, colorKeyMask);
+            perform_transfer_copy_src_type<uint16_t, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, src, dst, src_type, dst_type, colorKeyValue, colorKeyMask, source_data);
             break;
         case 24:
-            perform_transfer_copy_src_type<std::array<uint8_t, 3>, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, src, dst, src_type, dst_type, colorKeyValue, colorKeyMask);
+            perform_transfer_copy_src_type<std::array<uint8_t, 3>, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, src, dst, src_type, dst_type, colorKeyValue, colorKeyMask, source_data);
             break;
         case 32:
-            perform_transfer_copy_mode<uint32_t>(mem, src, dst, src_type, dst_type, colorKeyValue, colorKeyMask, colorKeyMode);
+            perform_transfer_copy_mode<uint32_t>(mem, src, dst, src_type, dst_type, colorKeyValue, colorKeyMask, colorKeyMode, source_data);
             break;
         case 64:
-            perform_transfer_copy_src_type<uint64_t, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, src, dst, src_type, dst_type, colorKeyValue, colorKeyMask);
+            perform_transfer_copy_src_type<uint64_t, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, src, dst, src_type, dst_type, colorKeyValue, colorKeyMask, source_data);
             break;
         case 128:
-            perform_transfer_copy_src_type<std::array<uint64_t, 2>, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, src, dst, src_type, dst_type, colorKeyValue, colorKeyMask);
+            perform_transfer_copy_src_type<std::array<uint64_t, 2>, SCE_GXM_TRANSFER_COLORKEY_NONE>(mem, src, dst, src_type, dst_type, colorKeyValue, colorKeyMask, source_data);
             break;
         }
+    };
+
+    if (renderer.current_backend == Backend::Vulkan && renderer.disable_surface_sync
+        && src_type == SCE_GXM_TRANSFER_LINEAR && dst_type == SCE_GXM_TRANSFER_LINEAR) {
+        auto &cache = static_cast<vulkan::VKState &>(renderer).surface_cache;
+        if (const auto *source = cache.prepare_color_transfer(images[0], images[1], colorKeyMode)) {
+            run_copy(source);
+            return;
+        }
+    }
+
+#ifdef __SWITCH__
+    if (renderer.current_backend == Backend::Deko3D && renderer.disable_surface_sync
+        && src_type == SCE_GXM_TRANSFER_LINEAR && dst_type == SCE_GXM_TRANSFER_LINEAR) {
+        auto &cache = static_cast<deko3d::DKState &>(renderer).surface_cache;
+        if (const auto *source = cache.prepare_color_transfer(images[0], images[1], colorKeyMode)) {
+            run_copy(source);
+            return;
+        }
+    }
+#endif
+
+    vulkan::CallbackRequestFunction copy_operation = [run_copy]() {
+        run_copy(nullptr);
     };
 
     if (renderer.current_backend == Backend::Vulkan && renderer.features.enable_memory_mapping && !renderer.disable_surface_sync) {
@@ -333,13 +323,27 @@ COMMAND(handle_transfer_downscale) {
         return;
     }
 
-    // adjust the x/y value
     const uint32_t pixel_bytes = gxm::get_bits_per_pixel(src->format) / 8;
+    const uint8_t *source_data = nullptr;
+    if (renderer.current_backend == Backend::Vulkan && renderer.disable_surface_sync) {
+        auto &cache = static_cast<vulkan::VKState &>(renderer).surface_cache;
+        source_data = cache.prepare_color_transfer(*src, *dst, SCE_GXM_TRANSFER_COLORKEY_NONE);
+    }
+#ifdef __SWITCH__
+    if (renderer.current_backend == Backend::Deko3D && renderer.disable_surface_sync) {
+        auto &cache = static_cast<deko3d::DKState &>(renderer).surface_cache;
+        source_data = cache.prepare_color_transfer(*src, *dst, SCE_GXM_TRANSFER_COLORKEY_NONE);
+    }
+#endif
+    if (source_data)
+        source_data += static_cast<ptrdiff_t>(src->y) * src->stride + static_cast<ptrdiff_t>(src->x) * pixel_bytes;
+
+    // adjust the x/y value
     src->address = (src->address.cast<uint8_t>() + src->y * src->stride + src->x * pixel_bytes).cast<void>();
     dst->address = (dst->address.cast<uint8_t>() + dst->y * dst->stride + dst->x * pixel_bytes).cast<void>();
 
     // only rgb formats are supported by the PS Vita for downscaling
-    vulkan::CallbackRequestFunction downscale_operation = [&mem, src, dst, pixel_bytes]() {
+    vulkan::CallbackRequestFunction downscale_operation = [&mem, src, dst, pixel_bytes, source_data]() {
         const uint64_t src_size = transfer_region_bytes(*src, pixel_bytes);
         if (!is_valid_addr_range_size(mem, src->address.address(), src_size)
             || !is_valid_addr_range_size(mem, dst->address.address(), transfer_region_bytes(*dst, pixel_bytes))) {
@@ -347,57 +351,63 @@ COMMAND(handle_transfer_downscale) {
             return;
         }
 
-        AVPixelFormat pixel_fmt = AV_PIX_FMT_NONE;
-        switch (src->format) {
-        case SCE_GXM_TRANSFER_FORMAT_U5U6U5_BGR:
-            pixel_fmt = AV_PIX_FMT_RGB565LE;
-            break;
-        case SCE_GXM_TRANSFER_FORMAT_U8U8U8_BGR:
-            pixel_fmt = AV_PIX_FMT_RGB24;
-            break;
-        case SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR:
-            pixel_fmt = AV_PIX_FMT_RGBA;
-            break;
-        default:
-            break;
-        }
-
-        uint8_t *src_ptr = src->address.cast<uint8_t>().get(mem);
+        const uint8_t *src_ptr = source_data ? source_data : src->address.cast<uint8_t>().get(mem);
         uint8_t *dst_ptr = dst->address.cast<uint8_t>().get(mem);
 
-        if (pixel_fmt != AV_PIX_FMT_NONE && src->stride > 0 && dst->stride > 0) {
-            // ffmpeg reads a little past the last row, which can be the end of the mapped memory
-            constexpr uint32_t overread = 64;
-            std::vector<uint8_t> padded_src;
-            const Ptr<uint8_t> last_read(static_cast<Address>(src->address.address() + src_size + overread - 1));
-            if (!last_read.valid(mem) || last_read.get(mem) != src_ptr + src_size + overread - 1) {
-                padded_src.resize(src_size + overread);
-                memcpy(padded_src.data(), src_ptr, src_size);
-                src_ptr = padded_src.data();
+        const bool exact_2x = src->stride > 0 && dst->stride > 0
+            && src->width >= dst->width * 2 && src->height >= dst->height * 2;
+        if (exact_2x && src->format == SCE_GXM_TRANSFER_FORMAT_U8U8U8U8_ABGR) {
+            for (uint32_t y = 0; y < dst->height; ++y) {
+                const uint8_t *r0 = src_ptr + static_cast<size_t>(src->stride) * (y * 2);
+                const uint8_t *r1 = r0 + src->stride;
+                uint8_t *d = dst_ptr + static_cast<size_t>(dst->stride) * y;
+                for (uint32_t x = 0; x < dst->width; ++x) {
+                    const uint8_t *p0 = r0 + x * 8;
+                    const uint8_t *p1 = r1 + x * 8;
+                    d[x * 4 + 0] = static_cast<uint8_t>((p0[0] + p0[4] + p1[0] + p1[4] + 2) >> 2);
+                    d[x * 4 + 1] = static_cast<uint8_t>((p0[1] + p0[5] + p1[1] + p1[5] + 2) >> 2);
+                    d[x * 4 + 2] = static_cast<uint8_t>((p0[2] + p0[6] + p1[2] + p1[6] + 2) >> 2);
+                    d[x * 4 + 3] = static_cast<uint8_t>((p0[3] + p0[7] + p1[3] + p1[7] + 2) >> 2);
+                }
             }
-
-            // use ffmpeg with the avg filter
-            SwsContext *ctx = sws_getContext(src->width, src->height, pixel_fmt, dst->width, dst->height, pixel_fmt, SWS_AREA, nullptr, nullptr, nullptr);
-            if (ctx == nullptr) {
-                LOG_ERROR("Failed to get ffmpeg context for format 0x{:0X}", fmt::underlying(src->format));
-            } else {
-                const uint8_t *const src_planes[4] = { src_ptr };
-                uint8_t *const dst_planes[4] = { dst_ptr };
-                const int src_strides[4] = { src->stride };
-                const int dst_strides[4] = { dst->stride };
-                sws_scale(ctx, src_planes, src_strides, 0, src->height, dst_planes, dst_strides);
-                sws_freeContext(ctx);
+        } else if (exact_2x && src->format == SCE_GXM_TRANSFER_FORMAT_U8U8U8_BGR) {
+            for (uint32_t y = 0; y < dst->height; ++y) {
+                const uint8_t *r0 = src_ptr + static_cast<size_t>(src->stride) * (y * 2);
+                const uint8_t *r1 = r0 + src->stride;
+                uint8_t *d = dst_ptr + static_cast<size_t>(dst->stride) * y;
+                for (uint32_t x = 0; x < dst->width; ++x) {
+                    const uint8_t *p0 = r0 + x * 6;
+                    const uint8_t *p1 = r1 + x * 6;
+                    d[x * 3 + 0] = static_cast<uint8_t>((p0[0] + p0[3] + p1[0] + p1[3] + 2) >> 2);
+                    d[x * 3 + 1] = static_cast<uint8_t>((p0[1] + p0[4] + p1[1] + p1[4] + 2) >> 2);
+                    d[x * 3 + 2] = static_cast<uint8_t>((p0[2] + p0[5] + p1[2] + p1[5] + 2) >> 2);
+                }
             }
-
+        } else if (exact_2x && src->format == SCE_GXM_TRANSFER_FORMAT_U5U6U5_BGR) {
+            for (uint32_t y = 0; y < dst->height; ++y) {
+                const uint8_t *r0 = src_ptr + static_cast<size_t>(src->stride) * (y * 2);
+                const uint8_t *r1 = r0 + src->stride;
+                uint8_t *d = dst_ptr + static_cast<size_t>(dst->stride) * y;
+                for (uint32_t x = 0; x < dst->width; ++x) {
+                    uint16_t p00, p01, p10, p11;
+                    memcpy(&p00, r0 + x * 4, sizeof(uint16_t));
+                    memcpy(&p01, r0 + x * 4 + 2, sizeof(uint16_t));
+                    memcpy(&p10, r1 + x * 4, sizeof(uint16_t));
+                    memcpy(&p11, r1 + x * 4 + 2, sizeof(uint16_t));
+                    const uint32_t c0 = ((p00 & 0x001Fu) + (p01 & 0x001Fu) + (p10 & 0x001Fu) + (p11 & 0x001Fu) + 2) >> 2;
+                    const uint32_t c1 = (((p00 >> 5) & 0x003Fu) + ((p01 >> 5) & 0x003Fu) + ((p10 >> 5) & 0x003Fu) + ((p11 >> 5) & 0x003Fu) + 2) >> 2;
+                    const uint32_t c2 = (((p00 >> 11) & 0x001Fu) + ((p01 >> 11) & 0x001Fu) + ((p10 >> 11) & 0x001Fu) + ((p11 >> 11) & 0x001Fu) + 2) >> 2;
+                    const uint16_t out = static_cast<uint16_t>(c0 | (c1 << 5) | (c2 << 11));
+                    memcpy(d + x * 2, &out, sizeof(uint16_t));
+                }
+            }
         } else {
-            // fallback, not (entirely) supported by ffmpeg
-            // slow and not entirely accurate (nearest instead of average) fallback
-
+            // nearest fallback for other formats or negative strides
             auto perform_downscale = [&]<typename T>(T type) {
                 for (size_t y = 0; y < dst->height; y++) {
                     // stride is in bytes
-                    T *src_line = reinterpret_cast<T *>(src_ptr + static_cast<size_t>(src->stride) * y * 2);
-                    T *dst_line = reinterpret_cast<T *>(dst_ptr + static_cast<size_t>(dst->stride) * y);
+                    const T *src_line = reinterpret_cast<const T *>(src_ptr + static_cast<ptrdiff_t>(src->stride) * y * 2);
+                    T *dst_line = reinterpret_cast<T *>(dst_ptr + static_cast<ptrdiff_t>(dst->stride) * y);
                     for (size_t x = 0; x < dst->width; x++) {
                         dst_line[x] = src_line[2 * x];
                     }

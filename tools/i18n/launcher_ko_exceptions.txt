@@ -12,11 +12,14 @@
 "FXAA"
 "FSR"
 "XMB (PS3)"
-"LSFG 2x"
+"LSFG"
+"MAKO SMAA"
+"PlayStation Vita"
+"60 FPS"
+"90 FPS"
+"120 FPS"
 "GameShare"
 "Vista"
-"SMB"
-"SMB - "
 "USB"
 "SD / USB / SMB"
 "ZL"
@@ -29,9 +32,6 @@
 "Español"
 "Italiano"
 "Português"
-
-# Drawn as a picture of the buttons, not as text.
-"Left / Right"
 
 # Failures of the start-up. They are printed on the text console or in a message box of the system, and neither
 # can draw Hangul.
@@ -52,6 +52,7 @@
 
 # Parts of a message that the sources join around a value: an HTTP status, a path, the name of a module.
 # These rare failures are shown in English.
+"  -  smb://"
 "GitHub returned HTTP "
 " Automatic rollback also failed; the previous launcher remains in "
 " has no published release (HTTP "
@@ -61,6 +62,11 @@
 "Could not write to "
 "Could not replace "
 "USB initialization failed (0x%08x)"
+
+# Upstream's words for counts. The launcher shows its own "%d saved share(s)" and "%d titles" instead.
+"saved share"
+"saved shares"
+"titles"
 
 # Not shown to the user: states of the compatibility database (the launcher shows a colour only), keys of
 # launcher.ini and of param.sfo, requests, logs, and the files the launcher writes.

@@ -205,6 +205,8 @@ EXPORT(int, ksceKernelFreeMemBlock, SceUID uid) {
     MemBlockRef block;
     if (const SceInt32 error = find_block(emuenv.kernel, uid, block))
         return RET_ERROR(error);
+    if (!block->owned)
+        return RET_ERROR(SCE_KERNEL_ERROR_ILLEGAL_PERMISSION);
 
     const auto state = emuenv.kernel.obj_store.get<SysmemState>();
     const auto guard = std::lock_guard<std::mutex>(state->mutex);
@@ -212,6 +214,10 @@ EXPORT(int, ksceKernelFreeMemBlock, SceUID uid) {
     if (!emuenv.kernel.objects.remove<MemBlock>(uid, thread_id))
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_UID);
 
+    if (const auto vm = state->vm_blocks.find(uid); vm != state->vm_blocks.end()) {
+        state->vm_space_used -= vm->second.size;
+        state->vm_blocks.erase(vm);
+    }
     state->blocks.erase(block->vbase);
     free(emuenv.mem, block->vbase);
     count_block(*state, block->type, -static_cast<SceSSize>(block->size));

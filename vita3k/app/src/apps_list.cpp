@@ -20,6 +20,7 @@
 #include <config/state.h>
 #include <emuenv/state.h>
 #include <io/state.h>
+#include <packages/license.h>
 #include <packages/sfo.h>
 #include <util/fs.h>
 #include <util/log.h>
@@ -89,6 +90,8 @@ static std::vector<AppCacheSource> collect_app_cache_sources(const EmuEnvState &
 
         const auto title_id = title_path.filename().generic_string();
         if (title_id.ends_with("_dec"))
+            return;
+        if (title_id == "NPXS10007" && find_title_license(emuenv.vita_fs_path, title_id).empty())
             return;
 
         sources.push_back({
@@ -645,6 +648,11 @@ void delete_app(EmuEnvState &emuenv, const std::string &app_path) {
         const auto shader_cache{ emuenv.cache_path / "shaders" / title_id };
         if (fs::exists(shader_cache))
             fs::remove_all(shader_cache);
+#ifdef VITA3K_SWITCH32
+        const auto shader_cache_deko3d{ emuenv.cache_path / "shaders-deko3d" / title_id };
+        if (fs::exists(shader_cache_deko3d))
+            fs::remove_all(shader_cache_deko3d);
+#endif
 #ifdef __SWITCH2__
         const auto shader_cache_nx2{ emuenv.cache_path / "shaders-nx2" / app_entry.title_id };
         if (fs::exists(shader_cache_nx2))

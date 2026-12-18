@@ -35,7 +35,7 @@ static constexpr int MASK_TEXTURE_SLOT_IMAGE = 1;
 static constexpr int COLOR_ATTACHMENT_RAW_TEXTURE_SLOT_IMAGE = 3;
 // texture unit of the mask in OpenGL SPIR-V shaders, after the fragment and vertex textures
 static constexpr int MASK_TEXTURE_SLOT_SAMPLER = 32;
-static constexpr uint32_t CURRENT_VERSION = 78;
+static constexpr uint32_t CURRENT_VERSION = 79;
 // fragment shader using the rendering surface as a storage image (because of shader interlock) have a line
 // layout (constant_id = GAMMA_CORRECTION_SPECIALIZATIO_ID) const bool is_srgb = false;
 // Setting this constant to true performs gamma correction in the shader
@@ -76,6 +76,8 @@ struct RegisterBlockLayout {
     uint32_t addressed_buffers = 0;
 };
 RegisterBlockLayout get_register_block_layout(const SceGxmProgram &program);
+// if the program sets an index register and has a secondary program, which can write to the registers with the uniforms
+bool may_index_written_uniforms(const SceGxmProgram &program);
 static constexpr uint32_t MAX_REGISTER_BLOCK_SIZE = 512;
 
 // The uniform buffers of a program are in one uniform block. If they do not fit, or if the program writes to them, they are
@@ -84,6 +86,8 @@ struct Deko3DBufferLayout {
     bool storage = false;
     // numbered like the uniform buffers of the renderer
     uint32_t storage_count = 0;
+    // bitmask of host buffer indices actually accessed via storage buffers
+    uint16_t storage_mask = 0;
     // in bytes, for programs with storage buffers
     uint32_t block_size = 0;
     std::array<uint32_t, SCE_GXM_REAL_MAX_UNIFORM_BUFFER> block_offsets{};
@@ -119,6 +123,9 @@ struct Hints {
 
     SceGxmOutputRegisterFormat output_register_format = SCE_GXM_OUTPUT_REGISTER_FORMAT_DECLARED;
 };
+
+// The type of the output registers of a native color program, unless the program decides it
+SceGxmParameterType get_native_output_type(const SceGxmProgram &program, SceGxmOutputRegisterFormat format);
 
 struct GeneratedShader {
     std::string glsl;

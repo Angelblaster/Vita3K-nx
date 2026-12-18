@@ -23,6 +23,7 @@
 #include <renderer/types.h>
 #include <threads/queue.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -30,6 +31,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -58,6 +60,42 @@ enum struct MappingMethod : int {
 
 namespace renderer {
 
+// Shader preparation's search (State::prepare_search): the programs it finds, handed
+// to the translators while it is still reading the game's files.
+struct ShaderPrepareFeed {
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::vector<std::vector<uint32_t>> programs; // found so far, word-aligned GXP programs
+    size_t taken = 0; // how many of them the translators took
+    bool finished = false;
+    std::atomic<uint64_t> bytes_done{ 0 }, bytes_total{ 0 };
+    std::atomic<bool> stop{ false };
+
+    // The search waits while this many programs wait for a translator: it reads far
+    // faster than they translate, and a game with tens of thousands of programs had
+    // them all in memory at once (Resident Evil Revelations 2 ran out of memory while
+    // preparing, 2026-12).
+    static constexpr size_t MAX_WAITING = 256;
+
+    void add(std::vector<uint32_t> &&program) {
+        {
+            std::unique_lock lock(mutex);
+            changed.wait(lock, [&] { return programs.size() - taken < MAX_WAITING || stop.load(); });
+            if (stop.load())
+                return;
+            programs.push_back(std::move(program));
+        }
+        changed.notify_all();
+    }
+    void finish() {
+        {
+            std::lock_guard lock(mutex);
+            finished = true;
+        }
+        changed.notify_all();
+    }
+};
+
 struct PerformanceOverlayState {
     bool enabled = false;
     int position = 0;
@@ -70,6 +108,8 @@ struct PerformanceOverlayState {
     uint32_t min_fps = 0;
     uint32_t max_fps = 0;
     uint32_t ms_per_frame = 0;
+    // The frames shown a second with frame generation's ("FPS: 30 → 60"), 0 while it adds none
+    uint32_t shown_fps = 0;
     std::array<float, 20> fps_values = {};
     uint32_t fps_values_count = 0;
     uint32_t current_fps_offset = 0;
@@ -101,6 +141,13 @@ struct State {
     FeatureState features;
     float res_multiplier;
     bool disable_surface_sync;
+    // Where guest reads of render targets cannot be trapped (the Switch), with
+    // surface sync on: 0 writes every linear render target back at the end of
+    // each scene. N > 0 writes back only what that scene's draws of at most N
+    // pixels (viewport and scissor, native resolution) covered; a target is
+    // written back whole again once a GXM transfer or a GPU buffer read uses
+    // its memory. Read by the render thread at each scene end.
+    std::atomic<uint32_t> surface_sync_max_pixels{ 0 };
     bool stretch_the_display_area;
     bool fullscreen_hd_res_pixel_perfect;
     bool fullscreen = false;
@@ -112,11 +159,65 @@ struct State {
 
     GXPPtrMap gxp_ptr_map;
     Queue<CommandList> command_buffer_queue;
+#ifdef VITA3K_SWITCH32
+    // The least room there is in the queue, and the lists of the frame so far (submit_command_list)
+    uint32_t min_pending_lists = 0;
+    std::atomic<uint32_t> frame_command_lists{ 0 };
+#endif
     std::condition_variable command_finish_one;
     std::mutex command_finish_one_mutex;
 
     std::condition_variable notification_ready;
     std::mutex notification_mutex;
+
+    // Monotonic display-queue frame counter used to bound how far sceGxmEndScene
+    // notifications can outrun the GPU wait thread.
+    std::atomic<uint64_t> submitted_display_frames{ 0 };
+    std::atomic<uint64_t> consumed_display_frames{ 0 };
+    std::atomic<uint64_t> completed_display_frames{ 0 };
+    std::condition_variable display_frame_done;
+    std::mutex display_frame_mutex;
+
+    void mark_consumed_display_frame(uint64_t frame_id) {
+        {
+            const std::lock_guard<std::mutex> lock(display_frame_mutex);
+            if (frame_id > consumed_display_frames.load(std::memory_order_relaxed))
+                consumed_display_frames.store(frame_id, std::memory_order_release);
+        }
+        display_frame_done.notify_all();
+    }
+
+    void wait_for_consumed_display_frame(uint64_t target_frame) {
+        if (consumed_display_frames.load(std::memory_order_acquire) >= target_frame)
+            return;
+        std::unique_lock<std::mutex> lock(display_frame_mutex);
+        while (consumed_display_frames.load(std::memory_order_acquire) < target_frame
+            && !render_abort.load(std::memory_order_relaxed)
+            && !device_lost.load(std::memory_order_acquire)
+            && !command_buffer_queue.is_aborted()) {
+            display_frame_done.wait_for(lock, std::chrono::milliseconds(5));
+        }
+    }
+
+    void mark_display_frame_done(uint64_t frame_id) {
+        {
+            const std::lock_guard<std::mutex> lock(display_frame_mutex);
+            if (frame_id > completed_display_frames.load(std::memory_order_relaxed))
+                completed_display_frames.store(frame_id, std::memory_order_release);
+        }
+        display_frame_done.notify_all();
+    }
+
+    void wait_for_display_frame(uint64_t target_frame) {
+        if (completed_display_frames.load(std::memory_order_acquire) >= target_frame)
+            return;
+        std::unique_lock<std::mutex> lock(display_frame_mutex);
+        while (completed_display_frames.load(std::memory_order_acquire) < target_frame
+            && !render_abort.load(std::memory_order_relaxed)
+            && !device_lost.load(std::memory_order_acquire)) {
+            display_frame_done.wait_for(lock, std::chrono::milliseconds(5));
+        }
+    }
 
     std::vector<ShadersHash> shaders_cache_hashs;
     std::string shader_version;
@@ -131,7 +232,10 @@ struct State {
 
     std::atomic<bool> async_flip_requested{ false };
     std::atomic<int> pending_vsync{ -1 };
-    std::atomic<float> fsr_sharpness{ 0.2f };
+    std::atomic<float> fsr_sharpness{ 0.8f };
+    std::atomic<bool> mako_scaler_enabled{ false };
+    std::atomic<uint32_t> mako_scaler_sharpness{ 50 };
+    std::atomic<bool> mako_smaa_enabled{ false };
 
     std::unique_ptr<std::thread> render_thread;
     // Set by the render loop itself, so that other threads can tell whether they are on it without
@@ -153,6 +257,30 @@ struct State {
     int precompile_progress = 0;
     int precompile_total = 0;
     std::string precompile_bg_path;
+
+    // Shader preparation: GXP programs found in the game's files before its first
+    // run (app/src/shader_prepare.cpp), translated during the boot step above so
+    // the game finds them on disk instead of translating them in play. The search
+    // runs on its own thread in that step and feeds the translators as it goes.
+    // Prepared shaders are listed in prepared-vk.dat and loaded at their first use;
+    // the manifest (shaders_cache_hashs) still lists only the ones a game has used.
+    std::function<void(ShaderPrepareFeed &)> prepare_search;
+    std::string prepare_signature;
+    // Preparation stopped before the end (B, or the game closed): the list stays on file
+    // as cut short when the game writes it again, so its next start goes on.
+    bool prepare_cut_short = false;
+    // B held on the preparation screen: the session goes back to the home screen.
+    std::atomic<bool> precompile_back_requested{ false };
+    // The game's files behind prepare_signature ("<path>\t<size>" lines), kept beside the
+    // prepared list so a later start can say which files changed.
+    std::string prepare_files;
+    std::set<Sha256Hash> prepared_shaders;
+    // Set when a draw dropped a prepared shader (its own hints differ); the list is
+    // written again with the pipeline cache.
+    std::atomic<bool> prepared_shaders_changed{ false };
+
+    // The first mask updates and scene masks go to the log (vulkan/scene.cpp, context.cpp).
+    std::atomic<int> mask_logs{ 0 };
 
     // only support disabled by default
     int supported_mapping_methods_mask = 1;
@@ -180,6 +308,12 @@ struct State {
     int sys_button = 0;
 
     PerformanceOverlayState perf_overlay;
+    // The frames frame generation (LSFG) has shown, for the performance overlay
+    std::atomic<uint64_t> generated_frames{ 0 };
+    // Delta of generated frames presented since the last SaltyNX report (Switch 1)
+    mutable std::atomic<uint32_t> saltynx_generated_frames{ 0 };
+    // Set by the render loop before render_frame/swap_window so Vulkan LSFG distinguishes new game frames
+    bool last_present_is_new_frame = false;
 
     void update_overlays();
     void init_overlay_font_dirs();
@@ -204,12 +338,31 @@ struct State {
     virtual int get_supported_filters() = 0;
     virtual void set_screen_filter(const std::string_view &filter) = 0;
     void set_fsr_sharpness(float sharpness);
+    void set_mako_scaler(bool enable) {
+        mako_scaler_enabled.store(enable, std::memory_order_relaxed);
+    }
+    void set_mako_sharpness(int sharpness) {
+        mako_scaler_sharpness.store(static_cast<uint32_t>(std::clamp(sharpness, 0, 100)), std::memory_order_relaxed);
+    }
+    void set_mako_smaa(bool enable) {
+        mako_smaa_enabled.store(enable, std::memory_order_relaxed);
+    }
+    void record_saltynx_generated(uint32_t count) {
+        if (count > 0)
+            saltynx_generated_frames.fetch_add(count, std::memory_order_relaxed);
+    }
+    uint32_t take_saltynx_generated() const {
+        return saltynx_generated_frames.exchange(0, std::memory_order_relaxed);
+    }
     virtual int get_max_anisotropic_filtering() = 0;
     virtual void set_anisotropic_filtering(int anisotropic_filtering) = 0;
     virtual int get_max_2d_texture_width() = 0;
     virtual void set_async_compilation(bool enable) {}
     void set_surface_sync_state(bool disable) {
         disable_surface_sync = disable;
+    }
+    void set_surface_sync_max_pixels(int pixels) {
+        surface_sync_max_pixels.store(pixels > 0 ? static_cast<uint32_t>(pixels) : 0, std::memory_order_relaxed);
     }
     void set_vsync_state(bool enable) {
         pending_vsync.store(enable ? 1 : 0, std::memory_order_relaxed);
@@ -248,6 +401,21 @@ struct State {
     virtual std::string_view get_gpu_name() = 0;
 
     virtual void precompile_shader(const ShadersHash &hash) = 0;
+    // Translate one program ahead of its use (see prepare_search); false when
+    // its translation depends on the draw, so it is left to the game's run.
+    virtual bool prepare_shader(const SceGxmProgram &program) {
+        return false;
+    }
+    // prepared_shaders as they are now, while preparation adds to them.
+    virtual std::vector<Sha256Hash> prepared_shaders_copy() {
+        return { prepared_shaders.begin(), prepared_shaders.end() };
+    }
+    // Whether preparation finished for the game files behind a signature, where it is
+    // kept with the compiled shaders (Deko3D) and not in prepared-vk.dat.
+    virtual bool is_prepared(const std::string &signature) {
+        return false;
+    }
+    virtual void set_prepared(const std::string &signature) {}
     virtual void preclose_action() = 0;
     virtual void wait_gpu_idle() {}
 

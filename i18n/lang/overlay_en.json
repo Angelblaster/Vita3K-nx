@@ -227,6 +227,10 @@
     "message": "Unavailable",
     "description": "Value of a quick menu entry that cannot be used, such as frame generation without Lossless.dll."
   },
+  "switch.quick_menu.on": {
+    "message": "On",
+    "description": "Frame generation entry of the quick menu: frame generation is on; it opens a submenu (>)."
+  },
   "switch.quick_menu.joycon_mouse": {
     "message": "Joy-Con mouse",
     "description": "Virtual mouse mode (Switch 2): the Joy-Con as a mouse."
@@ -371,6 +375,58 @@
     "message": "Bottom right",
     "description": "Overlay position value."
   },
+  "switch.settings.fsr_sharpness": {
+    "message": "FSR sharpness",
+    "description": "Quick menu setting: sharpness of the FSR screen filter."
+  },
+  "switch.settings.lsfg_mode": {
+    "message": "Mode",
+    "description": "Quick menu, frame generation list: how frames are generated (fixed or adaptive)."
+  },
+  "switch.settings.lsfg_fixed": {
+    "message": "Fixed",
+    "description": "Value of the frame generation mode: a fixed multiplier."
+  },
+  "switch.settings.lsfg_adaptive": {
+    "message": "Adaptive",
+    "description": "Value of the frame generation mode: frames are generated up to a target frame rate."
+  },
+  "switch.settings.lsfg_multiplier": {
+    "message": "Multiplier",
+    "description": "Quick menu, frame generation list: how many frames are shown for each frame of the game (2x to 4x)."
+  },
+  "switch.settings.lsfg_target": {
+    "message": "Adaptive target",
+    "description": "Quick menu, frame generation list: the frame rate adaptive frame generation aims for."
+  },
+  "switch.settings.auto": {
+    "message": "Auto",
+    "description": "Value of a setting that is chosen automatically."
+  },
+  "switch.settings.lsfg_flow": {
+    "message": "Flow resolution",
+    "description": "Quick menu, frame generation list: resolution of the optical flow."
+  },
+  "switch.settings.lsfg_performance": {
+    "message": "Performance mode",
+    "description": "Quick menu, frame generation list: LSFG's lighter path."
+  },
+  "switch.settings.lsfg_fp16": {
+    "message": "Half-precision FP16",
+    "description": "Quick menu, frame generation list (Switch 2): compute frame generation in half precision."
+  },
+  "switch.settings.lsfg_120hz": {
+    "message": "120 Hz Docked Mode",
+    "description": "Quick menu, frame generation list (Switch 2): 120 Hz output in TV mode."
+  },
+  "switch.settings.mako_scaler": {
+    "message": "MAKO Scaler",
+    "description": "Quick menu, frame generation list: the MAKO upscaler."
+  },
+  "switch.settings.mako_sharpness": {
+    "message": "MAKO sharpness",
+    "description": "Quick menu, frame generation list: sharpness of the MAKO upscaler."
+  },
   "switch.cheats.enable": {
     "message": "Enable cheats",
     "description": "Cheat list: master switch."
@@ -402,5 +458,13 @@
   "switch.cheats.saved": {
     "message": "Saved",
     "description": "Cheat list status."
+  },
+  "overlay.hold_to_play_now": {
+    "message": "Hold to play now",
+    "description": "Button hint (after the A button) on the shader preparation screen: holding A starts the game now; the rest is prepared at its next start."
+  },
+  "overlay.hold_to_go_back": {
+    "message": "Hold to go back",
+    "description": "Button hint (after the B button) on the shader preparation screen: holding B goes back to the home screen."
   }
 }

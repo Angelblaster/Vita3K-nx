@@ -44,6 +44,7 @@ using HostEntry = std::function<uint32_t(ThreadState &)>;
 // What a thread runs when it starts: guest code at an address, or host code
 using ThreadEntry = std::variant<Ptr<const void>, HostEntry>;
 struct KernelState;
+struct SysmemState;
 class Callback;
 using CallbackRef = Ref<Callback>;
 class EventFlag;
@@ -123,6 +124,8 @@ public:
     const int stack_size;
     const Block stack;
     const Block tls;
+    std::weak_ptr<SysmemState> sysmem_state;
+    SceUID stack_block = 0;
     // The pointer is fixed. The registers are only touched by the thread itself, or while
     // something holds it.
     const CPUStatePtr cpu;
@@ -156,6 +159,19 @@ public:
     // Runs the thread on its host thread: parks it dormant between starts, runs its guest code and
     // ends it, until it's deleted
     void run_loop();
+#ifdef VITA3K_NATIVE_CPU
+    // CPUState::fast_import (thread.cpp)
+    static bool run_fast_import(void *thread, uint32_t nid);
+    // Before each import: sleeps a little when the thread has only been asking for the time
+    void rest_between_clock_reads(uint32_t nid);
+    struct {
+        uint64_t import_serial = 0;
+        uint32_t lr = 0;
+        uint32_t sp = 0;
+        std::chrono::steady_clock::time_point first;
+        std::chrono::steady_clock::time_point last;
+    } clock_reads;
+#endif
     // Calls a guest function on the thread's CPU from inside a kernel call, usually one the thread
     // itself made, like a function pointer call from library code. The registers are then the ones
     // the function leaves. Returns its r0, or nothing if the thread's or the app's end cut it short.

@@ -32,9 +32,10 @@ struct ThreadState;
 void init_libraries(EmuEnvState &emuenv);
 void init_exported_vars(EmuEnvState &emuenv);
 CallResult call_import(EmuEnvState &emuenv, CPUState &cpu, uint32_t nid, SceUID thread_id);
-// Runs the most called functions of libkernel without leaving the translated code. Returns false without a change if
-// the function isn't one of them, or if it has to enter the kernel.
+// Runs the most called functions of libkernel and GXM without leaving the translated code. Returns false without a
+// change if the function isn't one of them, or if it has to enter the kernel.
 bool call_light_import(ThreadState &thread, uint32_t nid);
+bool call_light_gxm_import(CPUState &cpu, uint32_t nid);
 
 // Returns true if the NID has an HLE (C++) implementation in nids.inc.
 // Used to determine if an LLE export should be overridden with HLE dispatch.
@@ -76,8 +77,18 @@ bool is_sys_module_internal_loaded(EmuEnvState &emuenv, SceSysmoduleInternalModu
 
 void load_taihen_plugins_for_title(EmuEnvState &emuenv, const std::string &titleid);
 
+// Guest code that calls the HLE function `nid` (callable like any function),
+// in memory of its own; 0 when there is no memory.
+Address create_hle_stub(MemState &mem, uint32_t nid, const char *name);
+// True for the code create_hle_stub and the loader write for HLE calls.
+bool is_hle_stub(const uint32_t *code);
 Ptr<void> create_vtable(const std::vector<uint32_t> &nids, MemState &mem);
 Ptr<void> get_client_vtable(KernelState &kernel, MemState &mem);
+
+// The kernel plugins the emulator provides itself (kubridge, taiHEN, ioPlus):
+// a module UID for a search by name, so homebrew that checks they are loaded
+// runs; 0 for any other name.
+SceUID builtin_kernel_module_uid(const char *module_name);
 
 // The shell keeps these fonts in shared blocks that libpvf and WebKit open by name before an app starts.
 void create_system_font_blocks(EmuEnvState &emuenv);
