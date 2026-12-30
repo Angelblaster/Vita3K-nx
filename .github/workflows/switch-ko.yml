@@ -615,6 +615,7 @@ jobs:
             echo "원본: https://github.com/NaGaa95/Vita3K-nx"
             echo "빌드: https://github.com/${GITHUB_REPOSITORY} (${GITHUB_SHA})"
             echo "Mesa SDK: https://github.com/${MESA_REPO} (${MESA_COMMIT})"
+            echo "deko3d: external/deko3d (원본이 1.5.2까지 쓰던 사본, README 참고)"
             echo "SHA-256: $(sha256sum out/switch/vita3k/Vita3K.nro | cut -d' ' -f1)"
           } > out/BUILD_INFO.txt
           cat out/BUILD_INFO.txt

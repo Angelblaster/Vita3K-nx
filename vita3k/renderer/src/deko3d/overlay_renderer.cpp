@@ -914,6 +914,14 @@ void OverlayRenderer::render(uint32_t target_width, uint32_t target_height, floa
     dkBlendStateSetOps(&blend, DkBlendOp_Add, DkBlendOp_Add);
     dkBlendStateSetFactors(&blend, DkBlendFactor_SrcAlpha, DkBlendFactor_InvSrcAlpha, DkBlendFactor_Zero, DkBlendFactor_One);
     dkCmdBufBindBlendStates(cmd, 0, &blend, 1);
+#ifndef __SWITCH2__
+    {
+        // deko3d writes the destination color factor where the destination alpha factor goes
+        const uint32_t factor = blend.dstAlphaBlendFactor;
+        const uint32_t words[2] = { METHOD_BLEND_ALPHA_DST, (factor & 0x1Fu) | ((factor & 0x20u) ? 0xC000u : 0u) };
+        dkCmdBufReplayCmds(cmd, words, 2);
+    }
+#endif
 
     DkDepthStencilState depth_stencil;
     dkDepthStencilStateDefaults(&depth_stencil);
@@ -932,7 +940,8 @@ void OverlayRenderer::render(uint32_t target_width, uint32_t target_height, floa
     const DkShader *shaders[2] = { &d.vertex_shader.handle, &d.fragment_shader.handle };
     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
     // the vertex shader writes no clip distance
-    dkCmdBufSetClipDistances(cmd, 0, 0);
+    const uint32_t clip_words[2] = { METHOD_USER_CLIP_ENABLE, 0 };
+    dkCmdBufReplayCmds(cmd, clip_words, 2);
 
     // the shaders have Y pointing down
     const DkViewport viewport{ viewport_x, viewport_y, viewport_w, viewport_h, 0.0f, 1.0f };
