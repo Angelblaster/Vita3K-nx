@@ -113,6 +113,9 @@
   "overlay.exit": {
     "message": "종료"
   },
+  "overlay.loading_shaders": {
+    "message": "셰이더를 불러오는 중입니다. 잠시 기다려 주세요..."
+  },
   "overlay.compiling_shaders": {
     "message": "셰이더를 컴파일하는 중입니다. 잠시 기다려 주세요..."
   },
@@ -283,6 +286,9 @@
   },
   "switch.settings.fsr_sharpness": {
     "message": "FSR 선명도"
+  },
+  "switch.settings.lsfg_model": {
+    "message": "모델"
   },
   "switch.settings.lsfg_mode": {
     "message": "모드"

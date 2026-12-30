@@ -24,6 +24,8 @@
 #include <gxm/functions.h>
 #include <gxm/types.h>
 #include <renderer/functions.h>
+#include <renderer/shaders.h>
+#include <shader/gxp_parser.h>
 #include <util/align.h>
 #include <vkutil/vkutil.h>
 
@@ -108,13 +110,8 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
         return;
     }
 
-    if (index >= SCE_GXM_MAX_TEXTURE_UNITS) {
-        // Vertex textures
-        context.shader_hints.vertex_textures[index - SCE_GXM_MAX_TEXTURE_UNITS] = format;
-    } else {
-        context.shader_hints.fragment_textures[index] = format;
-    }
-
+    renderer::texture::remove_unused_filters(texture);
+    SceGxmTextureFormat new_hint = format;
     std::optional<TextureLookupResult> lookup_result = std::nullopt;
     vk::Sampler sampler;
 
@@ -123,10 +120,11 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
     const uint32_t descriptor_hash = (descriptor[0] * 0x9E3779B1U) ^ (descriptor[1] * 0x85EBCA77U) ^ (descriptor[2] * 0xC2B2AE3DU) ^ (descriptor[3] * 0x27D4EB2FU);
     VKContext::BoundTexture &bound = context.bound_textures[descriptor_hash >> 23];
     const bool already_bound = bound.descriptor == descriptor && bound.scene_timestamp == context.scene_timestamp
-        && bound.hash_generation == texture_cache.hash_generation && bound.cache_changes == texture_cache.cache_changes;
+        && bound.hash_generation == texture_cache.hash_generation && texture_cache.is_current(bound.binding);
     if (already_bound) {
         lookup_result = TextureLookupResult{ bound.view, bound.layout, bound.format };
         sampler = bound.sampler;
+        new_hint = bound.hint;
     }
 
     SceGxmColorBaseFormat format_target_of_texture;
@@ -180,7 +178,10 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
         sampler = texture_cache.get_retrieved_sampler();
     } else {
         context.state.surface_cache.note_texture_memory_read(texture);
+        renderer::texture::finish_writes_to_texture(context.state, mem, texture);
         texture_cache.cache_and_bind_texture(texture, mem);
+        if (texture_cache.is_other_format_bound())
+            new_hint = static_cast<SceGxmTextureFormat>(format | shader::REPLACED_TEXTURE);
         auto &image = texture_cache.current_texture->texture;
         lookup_result = TextureLookupResult{
             image.view,
@@ -190,7 +191,7 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
         sampler = texture_cache.get_retrieved_sampler();
         // the palette is checked each time
         if (!gxm::is_paletted_format(base_format))
-            bound = { descriptor, context.scene_timestamp, texture_cache.hash_generation, texture_cache.cache_changes, image.view, sampler, image.layout, image.format };
+            bound = { descriptor, context.scene_timestamp, texture_cache.hash_generation, texture_cache.get_binding(), image.view, sampler, image.layout, image.format, new_hint };
     }
 
     if (!is_vertex) {
@@ -201,6 +202,13 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
         // the pipeline is specialized on the cast units
         if (cast_units != old_cast_units)
             context.refresh_pipeline = true;
+    }
+
+    SceGxmTextureFormat &hint = is_vertex ? context.shader_hints.vertex_textures[index - SCE_GXM_MAX_TEXTURE_UNITS] : context.shader_hints.fragment_textures[index];
+    if (hint != new_hint) {
+        if (needs_other_shaders(hint, new_hint))
+            context.refresh_pipeline = true;
+        hint = new_hint;
     }
 
     const vk::ImageLayout layout = vkutil::get_underlying_layout(lookup_result->layout);
@@ -236,8 +244,7 @@ void sync_texture(VKContext &context, MemState &mem, std::size_t index, SceGxmTe
     }
 }
 
-void VKTextureCache::prepare_staging_buffer(bool is_configure) {
-    assert(!is_texture_transfer_ready);
+TextureStagingBuffer &VKTextureCache::take_staging_buffer(uint32_t size) {
     VKContext *context = reinterpret_cast<VKContext *>(state.context);
 
     TextureStagingBuffer *staging_buffer = &staging_buffers[staging_idx];
@@ -245,8 +252,9 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
     staging_buffer->used_so_far = align(staging_buffer->used_so_far, 16);
     // We can keep using the same buffer as before if there is enough memory left. Several scenes can share it:
     // they are submitted in order, so it is free once the last one is done.
+    // The 16-byte alignment can put used_so_far past the end.
     const bool use_previous_buffer = (staging_buffer->context == context) && (staging_buffer->scene_timestamp != ~uint64_t{ 0 })
-        && (staging_buffer->buffer.size - staging_buffer->used_so_far) >= current_texture->memory_needed;
+        && staging_buffer->buffer.size >= static_cast<vk::DeviceSize>(staging_buffer->used_so_far) + size;
 
     if (!use_previous_buffer) {
         staging_idx = (staging_idx + 1) % NB_TEXTURE_STAGING_BUFFERS;
@@ -295,7 +303,6 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
     }
 
     // then we can use the buffer
-    cmd_buffer = context->prerender_cmd;
     staging_buffer->context = context;
     staging_buffer->scene_timestamp = current_scene_timestamp;
     staging_buffer->frame_timestamp = state.frame_timestamp;
@@ -303,17 +310,25 @@ void VKTextureCache::prepare_staging_buffer(bool is_configure) {
     if (!use_previous_buffer) {
         staging_buffer->used_so_far = 0;
 
-        if (staging_buffer->buffer.size < current_texture->memory_needed) {
+        if (staging_buffer->buffer.size < size) {
             // we need to create a bigger buffer
             // destroy the previous one if there is, no need to defer destroy it as we know it is no longer being used
             staging_buffer->buffer.destroy();
 
             // room for several textures, or a few of them would use up the buffers and wait for the GPU
-            staging_buffer->buffer.size = std::max<vk::DeviceSize>(current_texture->memory_needed, MiB(1));
+            staging_buffer->buffer.size = std::max<vk::DeviceSize>(size, MiB(1));
             staging_buffer->buffer.init_buffer(vk::BufferUsageFlagBits::eTransferSrc, vkutil::vma_mapped_alloc_cached);
             staging_buffer->is_coherent = staging_buffer->buffer.is_host_coherent();
         }
     }
+
+    return *staging_buffer;
+}
+
+void VKTextureCache::prepare_staging_buffer(bool is_configure) {
+    assert(!is_texture_transfer_ready);
+    take_staging_buffer(current_texture->memory_needed);
+    cmd_buffer = static_cast<VKContext *>(state.context)->prerender_cmd;
 
     // now the transition
     vk::ImageSubresourceRange range{
@@ -344,15 +359,7 @@ bool VKTextureCache::init(const bool hashless_texture_cache, const fs::path &tex
 
     // check for linear filtering on depth support
     const vk::FormatProperties depth_linear = state.physical_device.getFormatProperties(state.deep_stencil_use);
-    const vk::FormatProperties x8d24_support = state.physical_device.getFormatProperties(vk::Format::eX8D24UnormPack32);
     support_depth_linear_filtering = static_cast<bool>(depth_linear.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImageFilterLinear);
-    support_x8d24 = static_cast<bool>(x8d24_support.optimalTilingFeatures & vk::FormatFeatureFlagBits::eDepthStencilAttachment);
-
-    // other format
-    const vk::FormatProperties e5rgb9_support = state.physical_device.getFormatProperties(vk::Format::eE5B9G9R9UfloatPack32);
-    const vk::FormatProperties a2rgb10_support = state.physical_device.getFormatProperties(vk::Format::eA2R10G10B10UnormPack32);
-    support_e5rgb9 = static_cast<bool>(e5rgb9_support.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage);
-    support_a2rgb10 = static_cast<bool>(a2rgb10_support.optimalTilingFeatures & vk::FormatFeatureFlagBits::eSampledImage);
 
     // TODO: PVRTC is mapped to RGBA8, so keep software decoding until native PVRTC formats are mapped.
     support_pvrt = false;
@@ -436,7 +443,7 @@ static uint32_t get_image_memory_upper_bound(const SceGxmTexture &gxm_texture, c
 }
 
 void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
-    const SceGxmTextureFormat format = gxm::get_format(gxm_texture);
+    const SceGxmTextureFormat format = renderer::texture::get_upload_format(gxm::get_format(gxm_texture));
     const SceGxmTextureBaseFormat base_format = gxm::get_base_format(format);
 
     const vk::ComponentMapping swizzle = texture::translate_swizzle(format);
@@ -466,7 +473,8 @@ void VKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
 
     current_texture->mip_count = mip_count;
     current_texture->is_cube = is_cube;
-    uint32_t memory_needed = get_image_memory_upper_bound(gxm_texture, vk_format, base_format);
+    // the stride is in texels of the guest format
+    uint32_t memory_needed = get_image_memory_upper_bound(gxm_texture, vk_format, gxm::get_base_format(gxm::get_format(gxm_texture)));
     if (mip_count > 1)
         // using mips, the overall memory needed will be 4/3 of the base memory
         // round up to 3/2

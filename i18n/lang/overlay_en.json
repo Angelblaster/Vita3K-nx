@@ -151,6 +151,10 @@
     "message": "Exit",
     "description": "Pause overlay exit button."
   },
+  "overlay.loading_shaders": {
+    "message": "Please wait, loading shaders...",
+    "description": "Overlay hint shown while the cached shaders are read or translated, before they compile."
+  },
   "overlay.compiling_shaders": {
     "message": "Please wait, compiling shaders...",
     "description": "Overlay hint shown while shaders compile."
@@ -378,6 +382,10 @@
   "switch.settings.fsr_sharpness": {
     "message": "FSR sharpness",
     "description": "Quick menu setting: sharpness of the FSR screen filter."
+  },
+  "switch.settings.lsfg_model": {
+    "message": "Model",
+    "description": "Quick menu, frame generation list: the frame generation model (LSFG 3.1 or LSFG 4)."
   },
   "switch.settings.lsfg_mode": {
     "message": "Mode",

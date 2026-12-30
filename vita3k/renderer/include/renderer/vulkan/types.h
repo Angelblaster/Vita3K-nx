@@ -19,6 +19,7 @@
 #include <array>
 #include <deque>
 
+#include <renderer/completion.h>
 #include <renderer/overlap.h>
 #include <renderer/texture_cache.h>
 #include <renderer/texture/readback.h>
@@ -86,7 +87,9 @@ struct VKTextureCache : public TextureCache {
     bool is_texture_transfer_ready = false;
 
     VKTextureCache(VKState &state);
-    // get an available staging buffer, wait for one if all are busy
+    // Get a staging buffer with size bytes left after used_so_far for the current scene, wait for one if all are busy.
+    // Its content is copied in the prerender command buffer.
+    TextureStagingBuffer &take_staging_buffer(uint32_t size);
     void prepare_staging_buffer(bool is_configure = false);
 
     bool init(const bool hashless_texture_cache, const fs::path &texture_folder, const std::string_view game_id);
@@ -126,6 +129,8 @@ struct FrameObject {
     std::vector<vk::Fence> rendered_fences;
     // equals to state.frame_timestamp when the frame object is used
     uint64_t frame_timestamp;
+    // where the completion queue was at the end of the frame, it may use the fences until then
+    uint32_t completion_position = 0;
 
     // there are at most 16 different textures for a given stage
     // stage_descriptor[i] is the descriptor when using (i+1) textures
@@ -235,8 +240,11 @@ struct TrappedBuffer {
 // What a buffer access is for (Switch Double Buffer): vertex accesses keep no
 // per-address entry.
 enum class BufferUse {
-    Other,
+    Index,
     Vertex,
+    Uniform,
+    // A surface that is about to be copied there
+    Surface,
 };
 
 struct BufferTrapping {
@@ -280,7 +288,9 @@ struct BufferTrapping {
     VKState &state;
 
     BufferTrapping(VKState &state);
-    TrappedBuffer *access_buffer(Address addr, uint32_t size, MemState &mem, bool always_trap = false, bool cover_everything = false, BufferUse use = BufferUse::Other);
+    // A clean trap reuses every byte and the cached maximum index. A write to
+    // just the first or last partial page must invalidate both.
+    TrappedBuffer *access_buffer(Address addr, uint32_t size, MemState &mem, bool always_trap = false, bool cover_everything = true, BufferUse use = BufferUse::Index);
     void remove_range(Address start, Address end);
 };
 
@@ -304,27 +314,6 @@ struct VisibilityQuery {
     bool increment;
 };
 
-struct FenceWaitRequest {
-    vk::Fence fence;
-};
-
-// request to trigger a notification after the previous fences have been waited for
-struct NotificationRequest {
-    SceGxmNotification notifications[2];
-};
-
-struct FrameDoneRequest {
-    uint64_t frame_timestamp;
-};
-
-struct DisplayFrameDoneRequest {
-    uint64_t frame_id;
-};
-
-struct SyncSignalRequest {
-    SceGxmSyncObject *sync;
-    uint32_t timestamp;
-};
 struct ColorSurfaceCacheInfo;
 
 struct PostSurfaceSyncRequest {
@@ -335,17 +324,11 @@ struct PostSurfaceSyncRequest {
     uint32_t generation;
     // Raised on each render bind so an older readback cannot stamp its hash over a newer render.
     uint32_t sync_generation;
+    // the component order can be another one by then too
+    SceGxmColorFormat format;
     vk::Rect2D rect;
     // what it copied is a part that a surface-sync-max-pixels scene end picked
     bool partial;
-};
-
-using CallbackRequestFunction = std::function<void()>;
-struct CallbackRequest {
-    // use a pointer so the size is similar to other elements of WaitThreadRequest
-    // and not to have to mess with move semantics
-    CallbackRequestFunction *callback;
-    bool wait_for_gpu = false;
 };
 
 // only used with the DoubleBuffer Method
@@ -359,19 +342,6 @@ struct BufferSyncRequest {
     uint32_t sync_generation = 0;
     bool partial = false;
 };
-
-// A parallel thread is handling these request and telling other waiting threads
-// when they are done
-// only used if memory mapping is enabled
-using WaitThreadRequest = std::variant<
-    FenceWaitRequest,
-    NotificationRequest,
-    FrameDoneRequest,
-    DisplayFrameDoneRequest,
-    BufferSyncRequest,
-    PostSurfaceSyncRequest,
-    SyncSignalRequest,
-    CallbackRequest>;
 
 struct VKContext : public renderer::Context {
     // GXM Context Info
@@ -447,16 +417,18 @@ struct VKContext : public renderer::Context {
     DrawUniforms fragment_uniforms;
 
     // The last lookups of textures that are not surfaces, as draws often share them. One is
-    // valid until the scene, the guest memory or the texture cache changes.
+    // valid until the scene, the guest memory or its binding changes.
     struct BoundTexture {
         std::array<uint32_t, 4> descriptor{};
         uint64_t scene_timestamp = 0;
         uint64_t hash_generation = 0;
-        uint64_t cache_changes = 0;
+        TextureCache::Binding binding;
         vk::ImageView view;
         vk::Sampler sampler;
         vkutil::ImageLayout layout{};
         vk::Format format{};
+        // of the texture, for the shaders
+        SceGxmTextureFormat hint{};
     };
     std::array<BoundTexture, 512> bound_textures;
 
@@ -553,7 +525,11 @@ struct VKContext : public renderer::Context {
 
     VKRenderTarget *render_target = nullptr;
     vk::Viewport viewport;
+    // How many times larger than viewport, around its center, the viewport set is (see get_host_guard_band)
+    float viewport_growth = 1.0f;
     vk::Rect2D scissor;
+    // The scissor set, which is scissor or what the guard band leaves of it (see get_guard_band_pixels)
+    vk::Rect2D scissor_set;
 
 #ifdef __SWITCH__
     // GPU time per frame for the performance log: a start and an end timestamp
@@ -585,11 +561,10 @@ struct VKContext : public renderer::Context {
     vk::Pipeline current_pipeline;
 
     vk::Framebuffer current_framebuffer;
+    vk::Extent2D current_framebuffer_extent;
     vk::Framebuffer current_shader_interlock_framebuffer = nullptr;
     // we need the format or image for some cases
     vkutil::Image *current_color_base_image;
-    uint32_t current_fb_width = 0;
-    uint32_t current_fb_height = 0;
     vk::Format current_color_format;
     vk::ImageView current_color_view;
     vk::ImageView current_color_storage_view;
@@ -633,7 +608,10 @@ struct VKContext : public renderer::Context {
     void end_visibility_query();
     void create_visibility_pipeline();
     void resolve_visibility_queries();
-    void stop_recording(const SceGxmNotification &notif1, const SceGxmNotification &notif2, bool submit = true);
+    // clear the mask of the scene, outside of a render pass
+    void clear_mask();
+    // Ends the command buffers and submits them. What the guest reads of the scene is copied for it then.
+    void stop_recording(bool submit = true);
 
     // check (when the render target has macroblock set) if we are drawing to another block
     void check_for_macroblock_change(bool is_draw);
@@ -641,6 +619,7 @@ struct VKContext : public renderer::Context {
 
 struct VKRenderTarget : public renderer::RenderTarget {
     vk::Device device;
+    VKState &state;
     uint16_t width;
     uint16_t height;
     // Original dimensions, restored before applying per-scene MSAA scaling.
@@ -652,8 +631,9 @@ struct VKRenderTarget : public renderer::RenderTarget {
     vk::Framebuffer mask_framebuffer;
     // false while the mask of the scene is known to accept every pixel, it is not read then
     bool mask_may_reject = true;
-    // the mask must be filled with ones before the scene writes to it
+    // the mask is cleared with this value before it is first used by the scene
     bool mask_clear_pending = false;
+    float mask_initial_value = 1.0f;
 
     uint64_t last_used_frame = 0;
 
@@ -670,6 +650,12 @@ struct VKRenderTarget : public renderer::RenderTarget {
 
     VKRenderTarget(VKState &state, const SceGxmRenderTargetParams &params);
     ~VKRenderTarget() override;
+
+    // The color image is only used by the scenes without a color surface and the mask by the scenes using it,
+    // so they are only created once needed.
+    // Both must be called while recording, outside of a render pass.
+    void ensure_color(vk::CommandBuffer cmd_buffer);
+    void ensure_mask();
 };
 
 struct VKFragmentProgram : public renderer::FragmentProgram {

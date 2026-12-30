@@ -13,6 +13,8 @@
 "FSR"
 "XMB (PS3)"
 "LSFG"
+"LSFG 3.1"
+"LSFG 4"
 "MAKO SMAA"
 "PlayStation Vita"
 "60 FPS"
@@ -35,11 +37,8 @@
 
 # Failures of the start-up. They are printed on the text console or in a message box of the system, and neither
 # can draw Hangul.
-"Vita3K Launcher"
-"Vita3K-nx - early startup failure\n\n%s\n\n"
-"Result: 0x%08X (module %u, description %u)\n\n"
-"Press A to exit."
-"Could not mount the embedded launcher RomFS."
+"Vita3K could not start.\n\n%s\n\nPress A to exit."
+"Its files could not be read."
 "SDL initialization failed."
 "Font initialization failed."
 "Image initialization failed."
@@ -68,16 +67,10 @@
 "saved shares"
 "titles"
 
-# Not shown to the user: states of the compatibility database (the launcher shows a colour only), keys of
-# launcher.ini and of param.sfo, requests, logs, and the files the launcher writes.
-"Nothing"
-"Bootable"
-"Intro"
-"Menu"
-"In-game (less)"
-"In-game (more)"
-"Playable"
-"Untested"
+# Not shown to the user: keys of launcher.ini and of param.sfo, the start of a package, arguments of the emulator,
+# requests, logs, and the files the launcher writes.
+"\u007fPKG"
+" --return \""
 "PCS"
 "SCEUF"
 "Last updated: "
@@ -113,4 +106,3 @@
 "*KERNEL"
 "Network share"
 "The SMB devoptab requires a signed off_t"
-"Vita3K launcher: could not unregister SMB device %s\n"

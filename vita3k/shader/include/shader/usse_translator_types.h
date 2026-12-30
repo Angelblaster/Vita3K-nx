@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <gxm/types.h>
 #include <shader/usse_types.h>
 
 #include <map>
@@ -43,6 +44,7 @@ struct SamplerInfo {
     DataType component_type;
     uint8_t component_count;
     bool is_cube;
+    SceGxmTextureFormat format;
 };
 using SamplerMap = std::map<uint32_t, SamplerInfo>;
 
@@ -136,6 +138,7 @@ struct SpirvShaderParameters {
     spv::Id has_texture_viewport_constant = 0;
 
     spv::Id frag_coord_id = 0;
+    spv::Id default_frag_depth_id = 0;
     spv::Id front_facing_id = 0;
 
     // When using shader interlock, specialization constant telling us if the texture is gamma corrected
@@ -161,6 +164,7 @@ struct NonDependentTextureQueryCallInfo {
     uint8_t component_count;
     // Maximum writable components; zero uses component_count.
     uint8_t store_component_count = 0;
+    SceGxmTextureFormat format;
 };
 
 using NonDependentTextureQueryCallInfos = std::vector<NonDependentTextureQueryCallInfo>;

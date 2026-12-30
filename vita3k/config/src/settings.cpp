@@ -38,6 +38,7 @@ void copy_global_to_current(Config::CurrentConfig &current, const Config &cfg) {
     current.guest_cores = cfg.guest_cores;
     current.switch_lsfg_enabled = cfg.switch_lsfg_enabled;
     current.switch_lsfg_mode = cfg.switch_lsfg_mode;
+    current.switch_lsfg_model = cfg.switch_lsfg_model;
     current.switch_lsfg_multiplier = cfg.switch_lsfg_multiplier;
     current.switch_lsfg_target_fps = cfg.switch_lsfg_target_fps;
     current.switch_lsfg_flow_scale = cfg.switch_lsfg_flow_scale;
@@ -69,7 +70,13 @@ void copy_global_to_current(Config::CurrentConfig &current, const Config &cfg) {
     current.import_textures = cfg.import_textures;
     current.export_textures = cfg.export_textures;
     current.export_as_png = cfg.export_as_png;
+#ifdef __SWITCH__
+    // the launcher writes the settings of the game it starts to the global config
     current.vblank_rate = cfg.vblank_rate;
+#else
+    // only a custom config can change it, an app that is not made for another rate runs at the wrong speed
+    current.vblank_rate = Config::CurrentConfig{}.vblank_rate;
+#endif
     current.shader_cache = cfg.shader_cache;
     current.shader_prepare = cfg.shader_prepare;
     current.spirv_shader = cfg.spirv_shader;
@@ -110,6 +117,7 @@ void copy_current_to_global(Config &cfg, const Config::CurrentConfig &current) {
     cfg.guest_cores = current.guest_cores;
     cfg.switch_lsfg_enabled = current.switch_lsfg_enabled;
     cfg.switch_lsfg_mode = current.switch_lsfg_mode;
+    cfg.switch_lsfg_model = current.switch_lsfg_model;
     cfg.switch_lsfg_multiplier = current.switch_lsfg_multiplier;
     cfg.switch_lsfg_target_fps = current.switch_lsfg_target_fps;
     cfg.switch_lsfg_flow_scale = current.switch_lsfg_flow_scale;
@@ -141,7 +149,9 @@ void copy_current_to_global(Config &cfg, const Config::CurrentConfig &current) {
     cfg.import_textures = current.import_textures;
     cfg.export_textures = current.export_textures;
     cfg.export_as_png = current.export_as_png;
+#ifdef __SWITCH__
     cfg.vblank_rate = current.vblank_rate;
+#endif
     cfg.shader_cache = current.shader_cache;
     cfg.shader_prepare = current.shader_prepare;
     cfg.spirv_shader = current.spirv_shader;
@@ -265,6 +275,8 @@ bool load_custom_config(Config::CurrentConfig &out, const fs::path &config_path,
             out.switch_lsfg_enabled = value.as_bool();
         if (const auto value = cpu.attribute("switch-lsfg-mode"); !value.empty())
             out.switch_lsfg_mode = value.as_string("adaptive");
+        if (const auto value = cpu.attribute("switch-lsfg-model"); !value.empty())
+            out.switch_lsfg_model = value.as_string("3");
         if (const auto value = cpu.attribute("switch-lsfg-multiplier"); !value.empty())
             out.switch_lsfg_multiplier = std::clamp(value.as_int(2), 2, 4);
         if (const auto value = cpu.attribute("switch-lsfg-target-fps"); !value.empty())
@@ -410,6 +422,7 @@ bool save_custom_config(const Config::CurrentConfig &cc, const fs::path &config_
     cpu_child.append_attribute("cpu-opt") = cc.cpu_opt;
     cpu_child.append_attribute("switch-lsfg-enabled") = cc.switch_lsfg_enabled;
     cpu_child.append_attribute("switch-lsfg-mode") = cc.switch_lsfg_mode.c_str();
+    cpu_child.append_attribute("switch-lsfg-model") = cc.switch_lsfg_model.c_str();
     cpu_child.append_attribute("switch-lsfg-multiplier") = cc.switch_lsfg_multiplier;
     cpu_child.append_attribute("switch-lsfg-target-fps") = cc.switch_lsfg_target_fps;
     cpu_child.append_attribute("switch-lsfg-flow-scale") = cc.switch_lsfg_flow_scale;
@@ -562,9 +575,12 @@ void apply_game_defaults(Config::CurrentConfig &cc, const std::string &app_path)
     // shows whatever was in that memory, as noise (tested on the Switch).
     // Call of Duty Black Ops: Declassified and Resistance: Burning Skies need it as
     // well (every region).
+    // PixelJunk Shooter Ultimate (EU, US, JP): draws the distances to the rocks and
+    // reads them for its collisions; without surface sync the game is over at once.
     static constexpr const char *SURFACE_SYNC_ALL[] = { "PCSE00294",
         "PCSE00097", "PCSB00213", "PCSB00232", "PCSG00135",
-        "PCSA00008", "PCSA00063", "PCSC00017", "PCSF00003", "PCSF00140", "PCSF00141", "PCSF00142" };
+        "PCSA00008", "PCSA00063", "PCSC00017", "PCSF00003", "PCSF00140", "PCSF00141", "PCSF00142",
+        "PCSB00548", "PCSE00451", "PCSG00384" };
     for (const char *id : SURFACE_SYNC_ALL)
         if (title_id == id) {
             cc.disable_surface_sync = false;

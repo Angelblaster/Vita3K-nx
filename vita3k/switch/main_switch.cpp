@@ -24,6 +24,7 @@
 
 #include "switch_state.h"
 #include "switch_installer.h"
+#include "switch_installer_text.h"
 
 #include <app/functions.h>
 #include <app/state.h>
@@ -47,7 +48,9 @@
 #include <overlay/hangul_common.h>
 #include <overlay/pause_overlay.h>
 #include <renderer/functions.h>
+#include <lsfg/dll.hpp>
 #include <renderer/lsfg_config.h>
+#include <renderer/lsfg_file.h>
 #include <renderer/vulkan/lsfg.h>
 #include <renderer/deko3d/lsfg_session.h>
 #include <renderer/frame_host.h>
@@ -56,6 +59,7 @@
 #include <touch/state.h>
 #include <util/log.h>
 #include <nids/functions.h>
+#include <util/switch_power.h>
 #include <util/switch_thread.h>
 #include <util/switch_vibration.h>
 #include <util/switch_overlay.h>
@@ -127,9 +131,12 @@ void switch_write_shared_fonts() {
         PlFontData data = {};
         if (stat(path.c_str(), &st) == 0 || R_FAILED(plGetSharedFontByType(&data, font.type)) || !data.address)
             continue;
+        // FS takes no buffers in shared memory, and libnx then writes them 4 KiB at a time
+        const char *const shared = static_cast<const char *>(data.address);
+        const std::vector<char> bytes(shared, shared + data.size);
         const std::string part = path + ".part";
         FILE *f = std::fopen(part.c_str(), "wb");
-        const bool written = f && std::fwrite(data.address, 1, data.size, f) == data.size;
+        const bool written = f && std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
         if (f && std::fclose(f) != 0)
             continue;
         if (written && std::rename(part.c_str(), path.c_str()) == 0)
@@ -563,6 +570,7 @@ struct VirtualMouseState {
     float y = 0.5f;
     bool pressed = false;
     bool was_pressed = false;
+    u64 last_poll_tick = 0;
     std::shared_ptr<VirtualMouseCursor> cursor;
 #ifdef __SWITCH2__
     // Mouse mode (Switch 2): both detached Joy-Cons as a pointer (HID Nmouse).
@@ -834,6 +842,7 @@ struct SwitchSixAxis {
     bool configured = false;
     u32 configured_style = 0;
     u32 configured_attributes = 0;
+    u64 last_sample = 0;
 
     void acquire(const u32 style, const u32 attributes) {
         add(0, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
@@ -926,6 +935,9 @@ struct SwitchSixAxis {
             emuenv.ctrl.has_motion_support = false;
             return;
         }
+        // The sensor has a new sample every 5 ms
+        if (std::exchange(last_sample, sensor.sampling_number) == sensor.sampling_number)
+            return;
 
         send(emuenv, handle_index == 0, sensor.acceleration, sensor.angular_velocity);
     }
@@ -962,10 +974,18 @@ struct SwitchControllerFrame {
     bool connected = false;
 };
 
+static bool is_menu_chord(const SwitchControllerFrame &frame) {
+    return frame.connected
+        && (frame.held & (HidNpadButton_L | HidNpadButton_R)) == (HidNpadButton_L | HidNpadButton_R)
+        && (frame.down & HidNpadButton_Plus);
+}
+
 struct SwitchControllerStatus {
     bool initialized = false;
     bool connected = false;
     u32 style = 0;
+    // Pressed for the quick menu or the keyboard and still held, so the game must not get them
+    u64 swallowed = 0;
 };
 
 // Buttons the pointer claims while it is on. The Vita has no mouse, so a game
@@ -1040,8 +1060,10 @@ static SwitchControllerFrame switch_poll_controller(EmuEnvState &emuenv, PadStat
         emuenv.touch.button_touch_held.store(0, std::memory_order_relaxed);
         if (!frame.connected)
             emuenv.ctrl.has_motion_support = false;
+        status.swallowed = frame.held;
         return frame;
     }
+    status.swallowed &= frame.held;
 
 #ifdef __SWITCH2__
     // (the guest's sensor drives the Vita's motion while it has one)
@@ -1061,6 +1083,7 @@ static SwitchControllerFrame switch_poll_controller(EmuEnvState &emuenv, PadStat
     if (guest_only)
         held = guest_held;
 #endif
+    held &= ~status.swallowed;
 
 #ifdef __SWITCH2__
     if (vmouse.enabled && vmouse.mouse_mode) {
@@ -1075,6 +1098,8 @@ static SwitchControllerFrame switch_poll_controller(EmuEnvState &emuenv, PadStat
         // Full deflection crosses the screen in about a second and a half, which
         // is quick enough to be useful and slow enough to hit a menu entry.
         constexpr float pointer_speed = 0.7f;
+        const u64 now = armGetSystemTick();
+        const float seconds = std::min(static_cast<float>(armTicksToNs(now - std::exchange(vmouse.last_poll_tick, now))) / 1e9f, 0.05f);
         constexpr float pointer_deadzone = 0.15f;
         const HidAnalogStickState stick = padGetStickPos(&pad, 0);
         float sx = static_cast<float>(stick.x) / 32767.0f;
@@ -1083,7 +1108,7 @@ static SwitchControllerFrame switch_poll_controller(EmuEnvState &emuenv, PadStat
         if (magnitude > pointer_deadzone) {
             // Rescale past the deadzone so the first movement is not a jump.
             const float scale = (magnitude - pointer_deadzone) / (1.0f - pointer_deadzone) / magnitude;
-            const float step = pointer_speed / 60.0f;
+            const float step = pointer_speed * seconds;
             vmouse.x = std::clamp(vmouse.x + sx * scale * step, 0.0f, 1.0f);
             // The stick's Y grows upwards, the screen's downwards.
             vmouse.y = std::clamp(vmouse.y - sy * scale * step, 0.0f, 1.0f);
@@ -1494,6 +1519,7 @@ enum LiveSetting {
     LIVE_SCREEN_FILTER = 0,
     LIVE_FSR_SHARPNESS,
     LIVE_LSFG_ENABLED,
+    LIVE_LSFG_MODEL,
     LIVE_LSFG_MODE,
     LIVE_LSFG_MULTIPLIER,
     LIVE_LSFG_TARGET_FPS,
@@ -1543,7 +1569,7 @@ static bool switch_framegen_menu_available(const EmuEnvState &emuenv) {
 }
 
 static bool is_framegen_live_setting(int setting) {
-    return setting == LIVE_LSFG_ENABLED || setting == LIVE_LSFG_MODE || setting == LIVE_LSFG_MULTIPLIER
+    return setting == LIVE_LSFG_ENABLED || setting == LIVE_LSFG_MODEL || setting == LIVE_LSFG_MODE || setting == LIVE_LSFG_MULTIPLIER
         || setting == LIVE_LSFG_TARGET_FPS || setting == LIVE_LSFG_FLOW || setting == LIVE_LSFG_PERFORMANCE
 #ifdef __SWITCH2__
         || setting == LIVE_LSFG_FP16 || setting == LIVE_LSFG_120HZ
@@ -1561,6 +1587,9 @@ static std::vector<int> shown_live_settings(const EmuEnvState &emuenv) {
             continue;
         if ((setting == LIVE_PERF_DETAIL || setting == LIVE_PERF_POSITION) && !emuenv.cfg.performance_overlay)
             continue;
+        // The Vulkan renderer picks how it presents by itself
+        if (setting == LIVE_VSYNC && emuenv.backend_renderer == renderer::Backend::Vulkan)
+            continue;
         shown.push_back(setting);
     }
     return shown;
@@ -1575,6 +1604,9 @@ static std::vector<int> shown_live_framegen_settings(const EmuEnvState &emuenv) 
     const bool lsfg_on = lsfg_avail && switch_lsfg_enabled(emuenv);
     const bool lsfg_ready = lsfg_on && switch_lsfg_prepared(emuenv);
     const bool lsfg_fixed = cc.switch_lsfg_mode == "fixed";
+    // Lossless Scaling 3.3 and later have no shaders in half precision, and LSFG 4, which only they have, no lighter ones
+    static const bool lsfg_has_fp16 = lsfg::dll_has_half_precision(renderer::lsfg_file::path());
+    const bool lsfg4_runs = cc.switch_lsfg_model == "4" && !lsfg_has_fp16;
     for (int setting = 0; setting < LIVE_SETTING_COUNT; setting++) {
         if (!is_framegen_live_setting(setting))
             continue;
@@ -1582,13 +1614,19 @@ static std::vector<int> shown_live_framegen_settings(const EmuEnvState &emuenv) 
             continue;
         if (setting == LIVE_MAKO_SHARPNESS && !cc.switch_mako_scaler)
             continue;
-        if ((setting == LIVE_LSFG_MODE || setting == LIVE_LSFG_MULTIPLIER || setting == LIVE_LSFG_TARGET_FPS
+        if ((setting == LIVE_LSFG_MODEL || setting == LIVE_LSFG_MODE || setting == LIVE_LSFG_MULTIPLIER || setting == LIVE_LSFG_TARGET_FPS
                 || setting == LIVE_LSFG_FLOW || setting == LIVE_LSFG_PERFORMANCE
 #ifdef __SWITCH2__
                 || setting == LIVE_LSFG_FP16 || setting == LIVE_LSFG_120HZ
 #endif
                 )
             && !lsfg_ready)
+            continue;
+#ifdef __SWITCH2__
+        if (setting == LIVE_LSFG_FP16 && !lsfg_has_fp16)
+            continue;
+#endif
+        if (setting == LIVE_LSFG_PERFORMANCE && lsfg4_runs)
             continue;
         if (setting == LIVE_LSFG_MULTIPLIER && !lsfg_fixed)
             continue;
@@ -1645,6 +1683,10 @@ static overlay::list_row build_live_setting_row(const EmuEnvState &emuenv, int s
     case LIVE_LSFG_ENABLED:
         row.primary = "LSFG";
         row.toggle = switch_lsfg_available(emuenv) && switch_lsfg_enabled(emuenv);
+        break;
+    case LIVE_LSFG_MODEL:
+        row.primary = lang::ui(lang::str::live_lsfg_model);
+        row.value = cc.switch_lsfg_model == "4" ? "LSFG 4" : "LSFG 3.1";
         break;
     case LIVE_LSFG_MODE:
         row.primary = lang::ui(lang::str::live_lsfg_mode);
@@ -1789,6 +1831,10 @@ static bool adjust_live_setting(EmuEnvState &emuenv, int index, int direction) {
         if (!switch_request_lsfg(emuenv, !switch_lsfg_enabled(emuenv)))
             return false;
         cc.switch_lsfg_enabled = switch_lsfg_enabled(emuenv);
+        break;
+    case LIVE_LSFG_MODEL:
+        cc.switch_lsfg_model = cc.switch_lsfg_model == "4" ? "3" : "4";
+        renderer::lsfg_config::set_from_config(cc);
         break;
     case LIVE_LSFG_MODE:
         cc.switch_lsfg_mode = cc.switch_lsfg_mode == "fixed" ? "adaptive" : "fixed";
@@ -1981,6 +2027,52 @@ static void hide_switch_quick_menu(app::AppSessionController &controller,
         emuenv->renderer->async_flip_requested.store(true, std::memory_order_release);
 }
 
+static bool exit_locked = false;
+
+// Without it "Close" in the HOME Menu ends the process where it is. With it appletMainLoop() returns false and the
+// system waits up to 15 seconds, for the play time, the shader caches and a save that is being written.
+class ExitLock {
+public:
+    ExitLock() {
+        exit_locked = R_SUCCEEDED(appletLockExit());
+    }
+    ~ExitLock() {
+        exit_locked = false;
+#ifdef __SWITCH2__
+        nx2ExitReleaseLockLast();
+#else
+        appletUnlockExit();
+#endif
+    }
+    ExitLock(const ExitLock &) = delete;
+    ExitLock &operator=(const ExitLock &) = delete;
+};
+
+#ifndef __SWITCH2__
+// The system runs the GPU at 307.2 MHz handheld, unless a game asks for the 460.8 MHz it also has for them
+class HandheldGpuBoost {
+public:
+    explicit HandheldGpuBoost(bool enabled) {
+        constexpr u32 GPU_460_MHZ = 0x92220007; // and 1020 MHz for the CPU, 1600 MHz for the memory
+        m_active = enabled
+            && R_SUCCEEDED(apmGetPerformanceConfiguration(ApmPerformanceMode_Normal, &m_previous))
+            && R_SUCCEEDED(apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, GPU_460_MHZ));
+        if (m_active)
+            LOG_INFO("Handheld GPU clock: 460.8 MHz");
+    }
+    ~HandheldGpuBoost() {
+        if (m_active)
+            apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, m_previous);
+    }
+    HandheldGpuBoost(const HandheldGpuBoost &) = delete;
+    HandheldGpuBoost &operator=(const HandheldGpuBoost &) = delete;
+
+private:
+    u32 m_previous = 0;
+    bool m_active = false;
+};
+#endif
+
 // Per-game boot + event loop. Mirrors main_android.cpp's SDL_main body without
 // the JNI/IME plumbing.
 SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
@@ -2087,6 +2179,9 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
             return result;
         }
 
+#ifndef __SWITCH2__
+        const HandheldGpuBoost handheld_gpu_boost(emuenv->cfg.switch_handheld_gpu_boost);
+#endif
         if (!session_controller->initialize_runtime()) {
             LOG_ERROR("Failed late initialisation.");
             cleanup_launch(app::AppSessionStopReason::LaunchFailure);
@@ -2100,6 +2195,8 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
             result.exit_code = -1;
             return result;
         }
+
+        const ExitLock exit_lock;
 
         if (auto request = emuenv->take_app_launch_request())
             pending_launch_request = std::move(request);
@@ -2179,10 +2276,25 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
         switch_start_preemption_watchdog(*emuenv);
 
         // Guest process time must not advance while the session is stopped:
-        // sceKernelGetProcessTime is a raw wall-clock delta from start_tick, so
+        // sceKernelGetProcessTime is a raw wall-clock delta from process_start, so
         // a 30 second HOME visit would hand the guest a 30 second frame delta.
-        uint64_t last_loop_tick = switch_guest_tick(*emuenv);
+        uint64_t last_loop_tick = switch_guest_clock();
         bool session_was_paused = false;
+
+        // The buttons that went down since the loop last looked at them
+        u64 buttons_down = 0;
+        // The minimal SDL3 Switch backend doesn't expose either device.
+        const auto poll_controller = [&] {
+            const bool input_intercepted = quick_menu_open || session_controller->is_paused();
+            const SwitchControllerFrame frame = switch_poll_controller(
+                *emuenv, pad, six_axis, controller_status, input_intercepted, virtual_mouse);
+            buttons_down |= frame.down;
+            return frame;
+        };
+        const auto poll_touch = [&] {
+            switch_poll_touch(*emuenv, touch_tracker,
+                !quick_menu_open && !session_controller->is_paused(), virtual_mouse);
+        };
 
         while (running) {
             if (!appletMainLoop()) {
@@ -2220,12 +2332,12 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
 
             // Donate the paused time back before the session goes on. The guest
             // still ran in a part of the iterations that paused and resumed it.
-            const uint64_t loop_tick = switch_guest_tick(*emuenv);
+            const uint64_t loop_tick = switch_guest_clock();
             const uint64_t loop_gap = loop_tick > last_loop_tick ? loop_tick - last_loop_tick : 0;
             last_loop_tick = loop_tick;
             const bool pause_donated = session_was_paused && session_controller->is_paused();
             if (pause_donated)
-                switch_advance_guest_start_tick(*emuenv, loop_gap);
+                switch_advance_guest_process_start(*emuenv, loop_gap);
 
             const int focus = lifecycle.focus_state.exchange(-1, std::memory_order_acq_rel);
             if (focus >= 0) {
@@ -2242,7 +2354,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
             constexpr uint64_t freeze_ticks = 100'000;
             const bool session_paused = session_controller->is_paused();
             if (!pause_donated && (session_was_paused || session_paused) && loop_gap > freeze_ticks)
-                switch_advance_guest_start_tick(*emuenv, loop_gap);
+                switch_advance_guest_process_start(*emuenv, loop_gap);
             session_was_paused = session_paused;
             if (lifecycle.operation_mode_changed.exchange(false, std::memory_order_acq_rel)) {
 #ifdef __SWITCH2__
@@ -2285,19 +2397,15 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                 session_controller->set_pause_reason(app::AppSessionPauseReason::User, true);
                 clear_switch_controller_input(*emuenv);
                 ime::process_pending_request(*emuenv);
+                // The next poll keeps the ones that are held
+                controller_status.swallowed = ~u64{ 0 };
                 session_controller->set_pause_reason(app::AppSessionPauseReason::User, false);
                 lifecycle.focus_state.store(static_cast<int>(appletGetFocusState()), std::memory_order_release);
             }
 
-            // The minimal SDL3 Switch backend doesn't expose either device.
-            const bool input_intercepted = quick_menu_open || session_controller->is_paused();
-            const SwitchControllerFrame controller = switch_poll_controller(
-                *emuenv, pad, six_axis, controller_status, input_intercepted, virtual_mouse);
-
-            const bool menu_chord = controller.connected
-                && (controller.held & (HidNpadButton_L | HidNpadButton_R)) == (HidNpadButton_L | HidNpadButton_R)
-                && (controller.down & HidNpadButton_Plus);
-            if (menu_chord) {
+            SwitchControllerFrame controller = poll_controller();
+            controller.down = std::exchange(buttons_down, 0);
+            if (is_menu_chord(controller)) {
                 if (quick_menu_open) {
                     hide_switch_quick_menu(*session_controller, quick_menu_overlay);
                     quick_menu_overlay.reset();
@@ -2605,8 +2713,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
                     menu_repeat_frames = 0;
             }
 
-            switch_poll_touch(*emuenv, touch_tracker,
-                !quick_menu_open && !session_controller->is_paused(), virtual_mouse);
+            poll_touch();
 
             if (!pending_launch_request) {
                 if (auto request = emuenv->take_app_launch_request()) {
@@ -2616,12 +2723,22 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
             }
 
             app::update_runtime_metrics(*emuenv, runtime_metrics);
+            switch_power_update();
 
             if (!session_controller->is_running())
                 running = false;
 
-            if (running)
-                SDL_Delay(16);
+            // The game gets the pad and the touch screen as they were at most 4 ms ago, the rest of the loop runs
+            // every 16 ms. The menu opens at once, before the game reads the buttons for it.
+            for (int polls = 3; running; polls--) {
+                SDL_Delay(4);
+                if (polls == 0)
+                    break;
+                const bool menu_chord = is_menu_chord(poll_controller());
+                poll_touch();
+                if (menu_chord)
+                    break;
+            }
         }
 
         LOG_INFO("Shutting down game");
@@ -2631,6 +2748,7 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
 #endif
         switch_stop_preemption_watchdog();
         switch_stop_vibration();
+        switch_power_release();
 
         if (quick_menu_open) {
             hide_switch_quick_menu(*session_controller, quick_menu_overlay);
@@ -2661,6 +2779,12 @@ SwitchRunResult run_game(const std::string &title_id, NWindow *nwindow,
 }
 
 } // namespace
+
+// std::abort() comes by here with the lock still held
+extern "C" void userAppExit() {
+    if (exit_locked)
+        appletUnlockExit();
+}
 
 int main(int argc, char *argv[]) {
 #ifdef __SWITCH2__
@@ -2708,7 +2832,7 @@ int main(int argc, char *argv[]) {
     }
 
     lang::set_ui_locale(ui_language);
-    set_switch_installer_language(ui_language);
+    installer_text::set_language(ui_language);
     {
         // A page of the overlay font atlas holds 256 neighbouring code points and takes a megabyte for each
         // font size. The syllables of a Korean text are spread over forty of them, so Hangul gets pages of its

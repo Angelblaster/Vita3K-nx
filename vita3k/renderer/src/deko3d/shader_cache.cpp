@@ -133,11 +133,11 @@ static uint64_t hash_pipeline_record(const GxmRecordState &record) {
 }
 
 // A shader's translation depends on its GXP and, for some draws, on more: a fragment
-// program's colour target when it has one channel or two F32 channels (where the colour
-// is read from, and F16 results kept at F32), and a vertex program's attributes when its
-// GXP declares none (stripped symbols). Those draws get their own key.
+// program's colour target when it has two F32 channels (F16 results are kept at F32), and
+// a vertex program's attributes when its GXP declares none (stripped symbols). Those draws get their own key. The hash is
+// the one of the program and its textures (update_shader_hashes).
 static bool is_translated_for_target(const shader::Hints &hints) {
-    return gxm::one_channel_source_component(hints.color_format) > 0 || gxm::get_base_format(hints.color_format) == SCE_GXM_COLOR_BASE_FORMAT_F32F32;
+    return gxm::get_base_format(hints.color_format) == SCE_GXM_COLOR_BASE_FORMAT_F32F32;
 }
 
 static Sha256Hash fragment_shader_key(const Sha256Hash &hash, const SceGxmProgram *program, const shader::Hints &hints) {
@@ -147,11 +147,8 @@ static Sha256Hash fragment_shader_key(const Sha256Hash &hash, const SceGxmProgra
     if (!is_translated_for_target(hints) && !indexes_uniforms && !storage_buffers)
         return hash;
     std::vector<uint8_t> keyed(hash.begin(), hash.end());
-    if (is_translated_for_target(hints)) {
+    if (is_translated_for_target(hints))
         keyed.push_back('C');
-        keyed.push_back(static_cast<uint8_t>(std::max(gxm::one_channel_source_component(hints.color_format), 0)));
-        keyed.push_back(gxm::get_base_format(hints.color_format) == SCE_GXM_COLOR_BASE_FORMAT_F32F32 ? 1 : 0);
-    }
     if (indexes_uniforms)
         keyed.push_back('I');
     if (storage_buffers)
@@ -159,7 +156,7 @@ static Sha256Hash fragment_shader_key(const Sha256Hash &hash, const SceGxmProgra
     return sha256(keyed.data(), keyed.size());
 }
 
-static Sha256Hash vertex_shader_key(const SceGxmVertexProgram &vertex_program, const SceGxmProgram *program) {
+static Sha256Hash vertex_shader_key(const Sha256Hash &hash, const SceGxmVertexProgram &vertex_program, const SceGxmProgram *program) {
     const VertexProgram &data = *vertex_program.renderer_data;
     const bool stripped = data.attribute_infos.empty() && program && program->primary_reg_count != 0;
     // how they are translated has changed since the first caches
@@ -167,8 +164,8 @@ static Sha256Hash vertex_shader_key(const SceGxmVertexProgram &vertex_program, c
     const bool indexes_uniforms = program && shader::may_index_written_uniforms(*program);
     const bool storage_buffers = data.deko3d_buffers.storage;
     if (!draws_points && !stripped && !indexes_uniforms && !storage_buffers)
-        return data.hash;
-    std::vector<uint8_t> keyed(data.hash.begin(), data.hash.end());
+        return hash;
+    std::vector<uint8_t> keyed(hash.begin(), hash.end());
     if (draws_points)
         keyed.push_back('P');
     if (indexes_uniforms)
@@ -205,6 +202,7 @@ static std::vector<uint32_t> copy_program(const SceGxmProgram &program) {
 void ShaderCache::Pack::open(const fs::path &path) {
     const std::scoped_lock lock(file_mutex, mutex);
     entries.clear();
+    loaded.clear();
     new_entries.clear();
     new_bytes = 0;
     end = 0;
@@ -255,6 +253,9 @@ void ShaderCache::Pack::open(const fs::path &path) {
     uint32_t header[2] = {};
     if (read_at(0, header, sizeof(header)) && header[0] == PACK_MAGIC && header[1] == PACK_VERSION) {
         end = sizeof(header);
+        // the whole file is read for the names, and a draw should not wait for the SD card to read it again
+        constexpr size_t MAX_LOADED_BYTES = 32 * 1024 * 1024;
+        size_t loaded_bytes = 0;
         // a record cut by a power off ends the pack and is written over
         uint32_t record[3];
         while (read_at(end, record, sizeof(record))) {
@@ -266,6 +267,13 @@ void ShaderCache::Pack::open(const fs::path &path) {
             std::string name(name_size, '\0');
             if (!read_at(end + sizeof(record), name.data(), name_size))
                 break;
+            if (shader_size <= block.size() && loaded_bytes + shader_size <= MAX_LOADED_BYTES) {
+                std::vector<uint8_t> dksh(shader_size);
+                if (!read_at(data, dksh.data(), shader_size))
+                    break;
+                loaded.emplace(data, std::move(dksh));
+                loaded_bytes += shader_size;
+            }
             entries[std::move(name)] = { data, shader_size, record[1] };
             end = data + shader_size;
         }
@@ -304,6 +312,7 @@ void ShaderCache::Pack::close() {
     if (file.is_open())
         file.close();
     entries.clear();
+    loaded.clear();
     new_entries.clear();
     new_bytes = 0;
 }
@@ -315,6 +324,14 @@ std::optional<ShaderCache::Pack::Entry> ShaderCache::Pack::find(const std::strin
 }
 
 bool ShaderCache::Pack::read(const Entry &entry, std::vector<uint8_t> &dksh) {
+    {
+        const std::lock_guard<std::mutex> lock(mutex);
+        if (const auto it = loaded.find(entry.offset); it != loaded.end()) {
+            dksh = std::move(it->second);
+            loaded.erase(it);
+            return true;
+        }
+    }
     const std::lock_guard<std::mutex> lock(file_mutex);
     if (!file.is_open())
         return false;
@@ -851,15 +868,15 @@ bool ShaderCache::load_prepared_shader(Shader &shader, const SceGxmProgram &prog
         return false;
     if (!(entry->info & PREPARED_ANY_OUTPUT) && shader::get_native_output_type(program, hints.output_register_format) != program.get_fragment_output_type())
         return false;
-    if (!(entry->info & PREPARED_ANY_TEXTURE)) {
-        const auto textures_used = gxp::get_textures_used(program);
-        for (size_t i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++) {
-            const SceGxmTextureFormat format = program.is_fragment() ? hints.fragment_textures[i] : hints.vertex_textures[i];
-            if (textures_used[i]
-                && (shader::get_texture_component_type(format) != shader::get_texture_component_type(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR)
-                    || shader::get_texture_component_count(format) != shader::get_texture_component_count(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR)))
-                return false;
-        }
+    const bool any_texture = (entry->info & PREPARED_ANY_TEXTURE) != 0;
+    const auto textures_used = gxp::get_textures_used(program);
+    for (size_t i = 0; i < SCE_GXM_MAX_TEXTURE_UNITS; i++) {
+        if (!textures_used[i])
+            continue;
+        const SceGxmTextureFormat format = program.is_fragment() ? hints.fragment_textures[i] : hints.vertex_textures[i];
+        // it was not translated for the formats that are sampled in another way
+        if (any_texture ? program.is_fragment() && shader::has_low_byte_halves(format) : needs_other_shaders(format, SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR))
+            return false;
     }
 
     std::vector<uint8_t> dksh;
@@ -1240,8 +1257,7 @@ void ShaderCache::build_pipeline(Pipeline &pipeline, DKContext &context, MemStat
     rasterizer.depthClampEnable = state.features.support_clip_distance;
     rasterizer.polygonModeFront = rasterizer.polygonModeBack = translate_polygon_mode(record.front_polygon_mode);
     rasterizer.cullMode = translate_cull_mode(record.viewport_flat ? SCE_GXM_CULL_NONE : record.cull_mode);
-    // front face is always counter clockwise
-    rasterizer.frontFace = DkFrontFace_CCW;
+    rasterizer.frontFace = DkFrontFace_CW;
     rasterizer.provokingVertex = DkProvokingVertex_First;
     rasterizer.depthBiasEnableMask = maskupdate ? 0 : DkPolygonFlag_All;
 
@@ -1253,9 +1269,8 @@ void ShaderCache::build_pipeline(Pipeline &pipeline, DKContext &context, MemStat
     depth_stencil.depthWriteEnable = !maskupdate && record.front_depth_write_mode == SCE_GXM_DEPTH_WRITE_ENABLED;
     depth_stencil.depthCompareOp = translate_depth_func(record.front_depth_func);
     depth_stencil.stencilTestEnable = !maskupdate;
-    // GXM's front state is for clockwise triangles, which are the back faces here
-    const GxmStencilStateOp &front = two_sided ? record.back_stencil_state_op : record.front_stencil_state_op;
-    const GxmStencilStateOp &back = record.front_stencil_state_op;
+    const GxmStencilStateOp &front = record.front_stencil_state_op;
+    const GxmStencilStateOp &back = two_sided ? record.back_stencil_state_op : record.front_stencil_state_op;
     depth_stencil.stencilFrontFailOp = translate_stencil_op(front.stencil_fail);
     depth_stencil.stencilFrontPassOp = translate_stencil_op(front.depth_pass);
     depth_stencil.stencilFrontDepthFailOp = translate_stencil_op(front.depth_fail);
@@ -1293,16 +1308,11 @@ void ShaderCache::build_pipeline(Pipeline &pipeline, DKContext &context, MemStat
     dkCmdBufBindVtxAttribState(capture_cmd, pipeline.input.attributes.data(), pipeline.input.attribute_count);
     dkCmdBufBindVtxBufferState(capture_cmd, pipeline.input.buffers.data(), pipeline.input.buffer_count);
     pipeline.words.resize(dkCmdBufEndCaptureCmds(capture_cmd));
-
-#ifndef __SWITCH2__
-    // deko3d writes the destination color factor where the destination alpha factor goes
-    const uint32_t factor = blend.dstAlphaBlendFactor;
-    pipeline.words.push_back(METHOD_BLEND_ALPHA_DST);
-    pipeline.words.push_back((factor & 0x1F) | ((factor & 0x20) ? 0xC000 : 0));
-#endif
 }
 
 const Pipeline *ShaderCache::retrieve_pipeline(DKContext &context, SceGxmPrimitiveType type, bool consider_for_async, MemState &mem) {
+    update_shader_hashes(context, mem, state.features);
+
     const GxmRecordState &record = context.record;
     uint64_t key = hash_pipeline_record(record);
 
@@ -1352,7 +1362,6 @@ const Pipeline *ShaderCache::retrieve_pipeline(DKContext &context, SceGxmPrimiti
         return &pipeline;
 
     // update the shader hints
-    context.shader_hints.color_format = record.color_surface.colorFormat;
     context.shader_hints.output_register_format = fragment_program.output_register_format;
     context.shader_hints.attributes = &vertex_gxm.attributes;
 
@@ -1364,13 +1373,13 @@ const Pipeline *ShaderCache::retrieve_pipeline(DKContext &context, SceGxmPrimiti
     // other draws can read what the program stores
     const bool urgent = may_store_to_memory(record, mem);
 
-    pipeline.vertex = retrieve_shader({ vertex_shader_key(vertex_gxm, vertex_gxp), 0 }, true, vertex_gxp, context.shader_hints, allow_async, urgent);
+    pipeline.vertex = retrieve_shader({ vertex_shader_key(record.vertex_program_hash, vertex_gxm, vertex_gxp), 0 }, true, vertex_gxp, context.shader_hints, allow_async, urgent);
     bool ready = pipeline.vertex != nullptr;
     if (is_fragment_disabled) {
         // depth-only draws still need the mask test before depth/stencil updates
         pipeline.fragment = (variant & FRAG_SPEC_MASK_TEST) ? &mask_test_shader : nullptr;
     } else {
-        pipeline.fragment = retrieve_shader({ fragment_shader_key(fragment_program.hash, fragment_gxp, context.shader_hints), variant }, false, fragment_gxp, context.shader_hints, allow_async, urgent);
+        pipeline.fragment = retrieve_shader({ fragment_shader_key(record.fragment_program_hash, fragment_gxp, context.shader_hints), variant }, false, fragment_gxp, context.shader_hints, allow_async, urgent);
         ready = ready && pipeline.fragment != nullptr;
     }
 
@@ -1385,9 +1394,7 @@ void bind_pipeline(DKState &state, const Pipeline &pipeline) {
     const DkShader *shaders[2] = { &pipeline.vertex->handle, pipeline.fragment ? &pipeline.fragment->handle : nullptr };
     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, pipeline.fragment ? 2 : 1);
 
-    // the library enables every clip distance, even those the shader does not write
-    const uint32_t clip_words[2] = { METHOD_USER_CLIP_ENABLE, (1U << std::min(pipeline.vertex->clip_distances, 8U)) - 1 };
-    dkCmdBufReplayCmds(cmd, clip_words, 2);
+    dkCmdBufSetClipDistances(cmd, (1U << std::min(pipeline.vertex->clip_distances, 8U)) - 1, 0);
 }
 
 } // namespace renderer::deko3d

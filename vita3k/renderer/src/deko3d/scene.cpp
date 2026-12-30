@@ -21,6 +21,7 @@
 #include <config/state.h>
 #include <gxm/functions.h>
 #include <mem/functions.h>
+#include <renderer/functions.h>
 #include <util/align.h>
 #include <util/log.h>
 
@@ -35,6 +36,15 @@
 namespace renderer::deko3d {
 
 static void record_draw_rect(DKContext &context) {
+    // The draw can reach past the viewport, in the guard band
+    const DkScissor &drawn = context.scissor_set;
+    if (drawn.width && drawn.height) {
+        context.draw_rect_x0 = std::min(context.draw_rect_x0, static_cast<int32_t>(drawn.x));
+        context.draw_rect_y0 = std::min(context.draw_rect_y0, static_cast<int32_t>(drawn.y));
+        context.draw_rect_x1 = std::max(context.draw_rect_x1, static_cast<int32_t>(drawn.x + drawn.width));
+        context.draw_rect_y1 = std::max(context.draw_rect_y1, static_cast<int32_t>(drawn.y + drawn.height));
+    }
+
     const float vx1f = context.viewport.x + context.viewport.width;
     const float vy1f = context.viewport.y + context.viewport.height;
     if (!std::isfinite(context.viewport.x) || !std::isfinite(context.viewport.y)
@@ -56,11 +66,6 @@ static void record_draw_rect(DKContext &context) {
 
     if (x1 <= x0 || y1 <= y0)
         return;
-
-    context.draw_rect_x0 = std::min(context.draw_rect_x0, x0);
-    context.draw_rect_y0 = std::min(context.draw_rect_y0, y0);
-    context.draw_rect_x1 = std::max(context.draw_rect_x1, x1);
-    context.draw_rect_y1 = std::max(context.draw_rect_y1, y1);
 
     const uint32_t max_pixels = context.state.surface_sync_max_pixels.load(std::memory_order_relaxed);
     const float scale = context.state.res_multiplier * context.state.res_multiplier;
@@ -94,6 +99,7 @@ static bool reuse_storage_copy(DKContext &context, const Address address, const 
 // read and written in place when its memory is imported
 static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderProgram &program, const bool vertex_shader, const int block_num, uint32_t size, Ptr<uint8_t> data) {
     DKState &state = context.state;
+    const bool is_store = (program.deko3d_buffers.store_mask & (1u << block_num)) != 0;
     const uint32_t declared = program.uniform_buffer_sizes.at(block_num) * 4;
     uint32_t read_size = program.uniform_read_sizes.at(block_num);
     if (read_size == 0 && program.uniform_buffer_sizes.at(block_num) >= SCE_GXM_MAX_UB_IN_FLOAT_UNIT) {
@@ -104,7 +110,7 @@ static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderPr
         read_size = std::max<uint32_t>(declared, KiB(16));
     }
     size = std::max<uint32_t>(std::min<uint32_t>(size, declared), read_size);
-    if (!program.buffer_store) {
+    if (!is_store) {
         if (const DkBufExtents surface_extents = state.surface_cache.retrieve_color_surface_as_buffer(data.address(), size); surface_extents.size) {
             (vertex_shader ? context.vertex_storage : context.fragment_storage)[block_num] = surface_extents;
             context.has_storage = true;
@@ -116,9 +122,10 @@ static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderPr
             return;
         }
     }
-    DkBufExtents extents = state.get_mapping_from(data.address(), size);
+    // One Piece: Burning Blood stores more vertices than the array in its program has
+    DkBufExtents extents = state.get_mapping_from(data.address(), is_store ? std::max<uint32_t>(size, KiB(256)) : size);
     if (extents.size) {
-        size = std::min(size, extents.size);
+        size = extents.size;
     } else if (!is_valid_addr_range_size(mem, data.address(), size)) {
         // An indexed memory buffer may sit near the end of an unmapped allocation:
         // clamp to the contiguous valid guest pages starting at data.address().
@@ -138,39 +145,39 @@ static void set_storage_buffer(DKContext &context, MemState &mem, const ShaderPr
 
     if (extents.size) {
 #ifdef VITA3K_IDENTITY_MEMORY
-        if (!program.buffer_store && size <= state.rings[RING_VERTEX].size() / 4
+        if (!is_store && size <= state.rings[RING_VERTEX].size() / 4
             && !state.guest_mirror.is_current(data.address(), size)
             && state.guest_mirror.is_hot(data.address(), size)) {
             extents = {};
         } else {
-            state.clean_guest_range(data.get(mem), size);
-            if (program.buffer_store)
+            state.storage_changed |= state.clean_guest_range(data.get(mem), size) > state.invalidated_clean;
+            if (is_store)
                 state.guest_mirror.keep_gpu_writes(data.address(), size);
         }
 #else
-        // a later write-back of the cache must not undo what the program stores
-        if (program.buffer_store)
-            armDCacheFlush(data.get(mem), size);
+        if (is_store)
+            state.flush_guest_range(data.get(mem), size);
         else
-            state.clean_guest_range(data.get(mem), size);
+            state.storage_changed |= state.clean_guest_range(data.get(mem), size) > state.invalidated_clean;
 #endif
     }
-    if (program.buffer_store)
+    if (is_store)
         context.storage_copy_generation++;
     if (!extents.size) {
-        if (program.buffer_store)
+        if (is_store)
             LOG_ERROR_ONCE("A program stores to memory that is not mapped for the GPU, which is lost");
         // the size can be lower than the one asked for above
-        if (program.buffer_store || !reuse_storage_copy(context, data.address(), size, extents)) {
+        if (is_store || !reuse_storage_copy(context, data.address(), size, extents)) {
             state.hold_draw_data();
             const uint64_t ring_position = state.rings[RING_VERTEX].get_head();
             uint8_t *const copy = state.rings[RING_VERTEX].allocate(size, extents.addr);
             if (!copy)
                 return;
             memcpy(copy, data.get(mem), size);
+            state.storage_changed = true;
             extents.size = size;
             // the allocation can have submitted what was recorded
-            if (!program.buffer_store) {
+            if (!is_store) {
                 DKContext::StorageCopy &last = context.storage_copies[(data.address() >> 4) % context.storage_copies.size()];
                 last = { data.address(), size, context.scene_timestamp, state.submission_head, context.storage_copy_generation, ring_position, extents.addr };
             }
@@ -277,23 +284,19 @@ static IndexRange index_range_of(const void *indices, size_t count, SceGxmIndexF
 }
 
 #ifndef __SWITCH2__
-// Zcull rejects whole tiles from a coarse depth, which does not follow a depth written by the shader. Its region is
-// turned off for those draws, and invalidated before the next one (0x19, as deko3d does for a new depth target).
+// Zcull rejects whole tiles from a coarse depth, which does not follow a depth written by the shader. It is turned off
+// for those draws, and invalidated before the next one.
 static void set_zcull_for_draw(DKState &state, bool shader_depth) {
-    uint32_t words[2];
-    uint32_t count = 0;
-    if (shader_depth != state.zcull_region_off) {
-        state.zcull_region_off = shader_depth;
-        words[count++] = (4U << 29) | ((shader_depth ? 0x3FU : 0U) << 16) | 0x564U;
+    if (shader_depth != state.zcull_off) {
+        state.zcull_off = shader_depth;
+        dkCmdBufSetZcullEnable(state.cmd, !shader_depth);
     }
     if (!shader_depth && state.zcull_stale) {
         state.zcull_stale = false;
-        words[count++] = (4U << 29) | (0x19U << 16) | 0x4B2U;
+        dkCmdBufBarrier(state.cmd, DkBarrier_None, DkInvalidateFlags_Zcull);
     }
     if (shader_depth)
         state.zcull_stale = true;
-    if (count)
-        dkCmdBufReplayCmds(state.cmd, words, count);
 }
 #endif
 
@@ -347,7 +350,17 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
     const bool is_line_draw = type == SCE_GXM_PRIMITIVE_LINES
         || record.front_polygon_mode == SCE_GXM_POLYGON_MODE_LINE
         || record.front_polygon_mode == SCE_GXM_POLYGON_MODE_TRIANGLE_LINE;
-    flush_dynamic_state(context, is_line_draw);
+    // The surface is twice as large with MSAA and no downscale. The guest viewport is not halved for a surface of half the
+    // size of the render target (surface_downscale).
+    const bool has_msaa = context.render_target->multisample_mode;
+    const bool has_downscale = record.color_surface.downscale;
+    const float units_per_pixel = (has_msaa && !has_downscale) ? 2.0f : 1.0f;
+    const float viewport_scale = state.res_multiplier * context.surface_downscale;
+    const float screen_width = context.render_target->width / state.res_multiplier;
+    const float screen_height = context.render_target->height / state.res_multiplier;
+    static constexpr HostViewportLimits viewport_limits{ .max_size = { 16384.0f, 16384.0f }, .bounds = { -32768.0f, 32767.0f } };
+    const float guard_band = get_host_guard_band(record, units_per_pixel, viewport_scale, screen_width / context.surface_downscale, screen_height / context.surface_downscale, viewport_limits);
+    flush_dynamic_state(context, is_line_draw, guard_band, units_per_pixel);
 
 #ifndef __SWITCH2__
     if (!maskupdate)
@@ -364,8 +377,6 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
         context.curr_frag_ublock.set_texture_count(frag_render_data->texture_count);
     }
 
-    const bool has_msaa = context.render_target->multisample_mode;
-    const bool has_downscale = record.color_surface.downscale;
     float pixel_scale = state.res_multiplier;
     if (has_msaa && !has_downscale)
         pixel_scale *= 2;
@@ -373,14 +384,24 @@ static bool prepare_draw(DKContext &context, SceGxmPrimitiveType type, SceGxmInd
         pixel_scale /= 2;
 
     auto &vert_ublock = context.curr_vert_ublock.base_block;
-    vert_ublock.viewport_flip = record.viewport_flip;
+    // the viewport flips: the shader only shrinks to it, as it is larger by the guard band, and mirrors
+    vert_ublock.viewport_flip = { (record.viewport_flat ? 1.0f : record.viewport_flip[0]) / guard_band, 1.0f / guard_band, 1.0f, 1.0f };
     vert_ublock.viewport_flag = (record.viewport_flat) ? 0.0f : 1.0f;
     vert_ublock.z_offset = record.z_offset;
     vert_ublock.z_scale = record.z_scale;
     vert_ublock.point_scale = pixel_scale;
     vert_ublock.far_clip = draw_drops_fragments_beyond_far_plane(record) ? 1.0f : 0.0f;
-    vert_ublock.screen_width = context.render_target->width / state.res_multiplier;
-    vert_ublock.screen_height = context.render_target->height / state.res_multiplier;
+    vert_ublock.screen_width = screen_width;
+    vert_ublock.screen_height = screen_height;
+    // in the units of screen_width
+    vert_ublock.viewport_x_offset = record.viewport_xy[0] * context.surface_downscale;
+    vert_ublock.viewport_y_offset = record.viewport_xy[1] * context.surface_downscale;
+    vert_ublock.viewport_x_scale = record.viewport_xy[2] * context.surface_downscale;
+    vert_ublock.viewport_y_scale = record.viewport_xy[3] * context.surface_downscale;
+    vert_ublock.units_per_pixel = units_per_pixel * context.surface_downscale;
+    // the polygon mode is only for triangles
+    const bool draws_corners = record.front_polygon_mode == SCE_GXM_POLYGON_MODE_TRIANGLE_POINT && type != SCE_GXM_PRIMITIVE_LINES && type != SCE_GXM_PRIMITIVE_POINTS;
+    vert_ublock.corner_size = draws_corners ? static_cast<float>(record.line_width) * viewport_scale : 0.0f;
 
     if (context.info_blocks_stale || context.curr_vert_ublock.changed || memcmp(&context.prev_vert_ublock, &vert_ublock, sizeof(vert_ublock)) != 0) {
         const uint32_t size = shader::RenderVertUniformBlockExtended::get_size(0, context.curr_vert_ublock.texture_count, true);
@@ -553,7 +574,7 @@ void draw(DKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     GxmRecordState &record = context.record;
     const SceGxmFragmentProgram &gxm_fragment_program = *record.fragment_program.get(mem);
     // Without a mask attachment, mask updates would overwrite the color surface.
-    if (!state.features.use_mask_bit && gxm_fragment_program.is_maskupdate)
+    if (gxm_fragment_program.is_maskupdate && !(state.features.use_mask_bit && context.render_target->get_mask()))
         return;
 
     state.hold_draw_data();
@@ -607,13 +628,13 @@ void draw(DKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     const ShaderProgram &vertex_data = *record.vertex_program.get(mem)->renderer_data;
     const ShaderProgram &fragment_data = *gxm_fragment_program.renderer_data;
     const bool stores = vertex_data.buffer_store || fragment_data.buffer_store;
-    if (stores || state.memory_stores_pending) {
-        // order it with the draws around it
-        dkCmdBufBarrier(cmd, DkBarrier_Primitives, DkInvalidateFlags_Shader);
+    const bool reads_changed_storage = state.storage_changed && (vertex_data.deko3d_buffers.storage || fragment_data.deko3d_buffers.storage);
+    if (stores || state.memory_stores_pending || reads_changed_storage) {
+        // The shaders can still have old data cached. What a program stores is also ordered with the draws around it.
+        dkCmdBufBarrier(cmd, stores || state.memory_stores_pending ? DkBarrier_Primitives : DkBarrier_None, DkInvalidateFlags_Shader);
         state.memory_stores_pending = stores;
-    } else if (vertex_data.deko3d_buffers.storage || fragment_data.deko3d_buffers.storage) {
-        // the shaders can still have old data cached
-        dkCmdBufBarrier(cmd, DkBarrier_None, DkInvalidateFlags_Shader);
+        state.storage_changed = false;
+        state.invalidated_clean = state.clean_count;
     }
     state.pending_cpu_read |= stores;
     // the color the program reads is its own target: the draws before must have reached it

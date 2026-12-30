@@ -23,7 +23,6 @@
 #include <util/string_utils.h>
 
 #include <algorithm>
-#include <mutex>
 
 namespace cheat {
 
@@ -52,32 +51,12 @@ uint32_t width_mask(CodeWidth width) {
     }
 }
 
-// A null pointer plus an offset lands in the reserved null pages, which are allocated but not accessible.
-bool is_accessible(const MemState &mem, uint32_t address, uint32_t size) {
-    return is_valid_addr_len(mem, address, size);
-}
-
-// The guest pages a value spans are not necessarily contiguous in host memory, so go byte by byte.
 bool read_bytes(MemState &mem, uint32_t address, uint8_t *destination, uint32_t size) {
-    const std::lock_guard<std::mutex> lock(mem.generation_mutex);
-    if (!is_accessible(mem, address, size))
-        return false;
-
-    for (uint32_t i = 0; i < size; ++i)
-        destination[i] = *Ptr<uint8_t>(address + i).get(mem);
-
-    return true;
+    return read_guest(mem, destination, address, size);
 }
 
 bool write_bytes(MemState &mem, uint32_t address, const uint8_t *source, uint32_t size) {
-    const std::lock_guard<std::mutex> lock(mem.generation_mutex);
-    if (!is_accessible(mem, address, size))
-        return false;
-
-    for (uint32_t i = 0; i < size; ++i)
-        *Ptr<uint8_t>(address + i).get(mem) = source[i];
-
-    return true;
+    return write_guest(mem, address, source, size);
 }
 
 bool read_value(MemState &mem, uint32_t address, CodeWidth width, uint32_t &value) {
@@ -737,8 +716,8 @@ bool save(CheatState &state, const fs::path &cheats_dir) {
         const fs::path copy = cheats_dir / state.file.path.filename();
         std::error_code error;
         if (!fs::equivalent(copy, state.file.path, error)) {
-            if (!fs::copy_file(state.file.path, copy, fs::copy_options::overwrite_existing, error)) {
-                LOG_ERROR("Failed to copy cheat file {} to {}: {}", state.file.path, copy, error.message());
+            if (!fs_utils::copy_file(state.file.path, copy)) {
+                LOG_ERROR("Failed to copy cheat file {} to {}", state.file.path, copy);
                 return false;
             }
             state.file.path = copy;

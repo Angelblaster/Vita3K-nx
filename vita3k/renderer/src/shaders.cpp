@@ -19,9 +19,12 @@
 
 #include <renderer/vulkan/state.h>
 
+#include <gxm/functions.h>
 #include <gxm/types.h>
+#include <renderer/color_store.h>
 #include <renderer/state.h>
 #include <renderer/types.h>
+#include <shader/gxp_parser.h>
 #include <shader/spirv_recompiler.h>
 #include <util/fs.h>
 #include <util/hash.h>
@@ -32,7 +35,9 @@
 #include <util/switch_storage.h>
 #include <util/switch_thread.h>
 
+#include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -54,6 +59,69 @@
 #endif
 
 namespace renderer {
+
+// The keys of all base formats (bits 24 to 28 and 31) and swizzles (bits 12 to 14), then the ones of replaced textures (bit 0)
+static const auto TEXTURE_KEYS = []() {
+    const auto make_key = [](SceGxmTextureFormat format) -> uint8_t {
+        // how a sample becomes its low byte depends on the sign and the swizzle, which say the type and count too
+        if (shader::has_low_byte_halves(format))
+            return static_cast<uint8_t>(0x80 | (gxm::get_base_format(format) == SCE_GXM_TEXTURE_BASE_FORMAT_S16 ? 8 : 0) | (format & SCE_GXM_TEXTURE_SWIZZLE_MASK) >> 12);
+        return static_cast<uint8_t>(shader::get_texture_component_type(format)) << 3 | shader::get_texture_component_count(format);
+    };
+    std::array<uint8_t, 1024> keys;
+    for (uint32_t i = 0; i < keys.size(); i++) {
+        const auto format = static_cast<SceGxmTextureFormat>((i >> 8 & 1) << 31 | (i >> 3 & 0x1F) << 24 | (i & 7) << 12 | (i >> 9 ? shader::REPLACED_TEXTURE : 0));
+        keys[i] = make_key(format) ^ make_key(SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR);
+    }
+    return keys;
+}();
+
+// What the translation of a program depends on in the format of a texture, 0 for four 8 bit components, which most have.
+// Every lookup of a pipeline needs it for each texture.
+static uint8_t get_texture_key(SceGxmTextureFormat format) {
+    const uint32_t bits = format;
+    return TEXTURE_KEYS[(bits & shader::REPLACED_TEXTURE) << 9 | (bits >> 31) << 8 | (bits >> 24 & 0x1F) << 3 | (bits >> 12 & 7)];
+}
+
+// The hash of the shader translated from a program for its textures. Each texture changes a byte of its own.
+static Sha256Hash get_shader_hash(const Sha256Hash &program_hash, const SceGxmTextureFormat *textures, const TextureInfo &textures_used) {
+    Sha256Hash hash = program_hash;
+    for (uint32_t used = static_cast<uint32_t>(textures_used.to_ulong()); used != 0; used &= used - 1) {
+        const int i = std::countr_zero(used);
+        hash[i] ^= get_texture_key(textures[i]);
+    }
+    return hash;
+}
+
+// The shader of a program that reads its surface declares the format of the image. The key of U8U8U8U8 is 0.
+static uint8_t get_surface_key(const SceGxmProgram &program, SceGxmColorFormat format) {
+    if (!program.is_frag_color_used())
+        return 0;
+    const uint32_t base_format = gxm::get_base_format(format);
+    return static_cast<uint8_t>((base_format >> 28) | ((base_format >> 23) & 3) << 4);
+}
+
+void update_shader_hashes(Context &context, const MemState &mem, const FeatureState &features) {
+    const ShaderProgram &vertex = *context.record.vertex_program.get(mem)->renderer_data;
+    const SceGxmFragmentProgram &fragment_program = *context.record.fragment_program.get(mem);
+    const ShaderProgram &fragment = *fragment_program.renderer_data;
+    context.shader_hints.color_format = static_cast<SceGxmColorFormat>(get_image_format(context.record.color_surface.colorFormat));
+    context.record.vertex_program_hash = get_shader_hash(vertex.hash, context.shader_hints.vertex_textures, vertex.textures_used);
+    context.record.fragment_program_hash = get_shader_hash(fragment.hash, context.shader_hints.fragment_textures, fragment.textures_used);
+    if (features.should_use_shader_interlock() && !features.support_unknown_format)
+        context.record.fragment_program_hash[SCE_GXM_MAX_TEXTURE_UNITS + 1] ^= get_surface_key(*fragment_program.program.get(mem), context.shader_hints.color_format);
+}
+
+bool needs_other_shaders(SceGxmTextureFormat format, SceGxmTextureFormat other) {
+    return get_texture_key(format) != get_texture_key(other);
+}
+
+Sha256Hash get_depth_variant_hash(const Sha256Hash &hash, bool replacement) {
+    Sha256Hash variant = hash;
+    // The textures change the bytes before this one, and the format of the surface the next one
+    variant[SCE_GXM_MAX_TEXTURE_UNITS] ^= replacement ? 1 : 0;
+    return variant;
+}
 
 #ifdef __SWITCH__
 class ShaderCacheIndex {
@@ -232,6 +300,9 @@ fs::path list_to_read(const fs::path &path) {
     return error ? fresh : path;
 }
 
+// The two hashes and the flags of a ShadersHash
+static constexpr size_t HASHES_ENTRY_SIZE = 2 * sizeof(Sha256Hash) + sizeof(uint32_t);
+
 bool get_shaders_cache_hashs(State &renderer) {
 #ifdef __SWITCH__
     shader_cache_index.reset();
@@ -259,12 +330,6 @@ bool get_shaders_cache_hashs(State &renderer) {
     shaders_hashs.read((char *)&features_mask, sizeof(uint32_t));
     if (!shaders_hashs)
         return false;
-    const auto entries_begin = shaders_hashs.tellg();
-    shaders_hashs.seekg(0, std::ios::end);
-    const auto remaining = shaders_hashs.tellg() - entries_begin;
-    if (remaining < 0 || size > static_cast<size_t>(remaining) / (2 * sizeof(Sha256Hash)))
-        return false;
-    shaders_hashs.seekg(entries_begin);
     if (versionInFile != shader::CURRENT_VERSION || features_mask != renderer.get_features_mask()) {
         shaders_hashs.close();
         remove_translations(renderer.shaders_path);
@@ -275,6 +340,12 @@ bool get_shaders_cache_hashs(State &renderer) {
             LOG_WARN("Incompatible GPU features enabled, recreating shader cache");
         return false;
     }
+    const auto entries_begin = shaders_hashs.tellg();
+    shaders_hashs.seekg(0, std::ios::end);
+    const auto remaining = shaders_hashs.tellg() - entries_begin;
+    if (remaining < 0 || size > static_cast<size_t>(remaining) / HASHES_ENTRY_SIZE)
+        return false;
+    shaders_hashs.seekg(entries_begin);
 
     if (renderer.current_backend == Backend::Vulkan) {
         // Read the pipeline cache
@@ -294,12 +365,13 @@ bool get_shaders_cache_hashs(State &renderer) {
         ShadersHash hash;
         hash.frag = read();
         hash.vert = read();
+        shaders_hashs.read(reinterpret_cast<char *>(&hash.flags), sizeof(hash.flags));
         if (!shaders_hashs) {
             renderer.shaders_cache_hashs.clear();
             return false;
         }
 
-        renderer.shaders_cache_hashs.push_back({ hash.frag, hash.vert });
+        renderer.shaders_cache_hashs.push_back(hash);
     }
 
     shaders_hashs.close();
@@ -311,7 +383,7 @@ static std::vector<uint8_t> serialize_shader_hashes(State &renderer, const std::
     const size_t count = hashes.size();
     const uint32_t version = shader::CURRENT_VERSION;
     const uint32_t features = renderer.get_features_mask();
-    std::vector<uint8_t> data(sizeof(count) + sizeof(version) + sizeof(features) + count * 2 * sizeof(Sha256Hash));
+    std::vector<uint8_t> data(sizeof(count) + sizeof(version) + sizeof(features) + count * HASHES_ENTRY_SIZE);
     auto cursor = data.data();
     const auto append = [&](const void *value, size_t size) {
         std::memcpy(cursor, value, size);
@@ -323,6 +395,7 @@ static std::vector<uint8_t> serialize_shader_hashes(State &renderer, const std::
     for (const auto &hash : hashes) {
         append(hash.frag.data(), sizeof(Sha256Hash));
         append(hash.vert.data(), sizeof(Sha256Hash));
+        append(&hash.flags, sizeof(hash.flags));
     }
     return data;
 }
@@ -646,6 +719,14 @@ public:
         return open() && entries.contains(name);
     }
 
+    void visit(const std::function<void(std::string_view)> &visitor) {
+        std::lock_guard lock(mutex);
+        if (!open())
+            return;
+        for (const auto &[name, entry] : entries)
+            visitor(name);
+    }
+
     void remove(const std::string &name) {
         std::lock_guard lock(mutex);
         if (open() && entries.erase(name))
@@ -940,6 +1021,13 @@ void tidy_shader_cache(State &renderer) {
 
 bool shader_cache_has(const fs::path &shader_path) {
     return pack_for(shader_path.parent_path())->contains(pack_name(shader_path)) || old_shader_file_exists(shader_path);
+}
+
+void visit_cached_shaders(const fs::path &folder, const std::function<void(std::string_view name)> &visit) {
+    pack_for(folder)->visit(visit);
+    std::error_code error;
+    for (fs::directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
+        visit(pack_name(it->path()));
 }
 
 // programs-seen.dat, beside the shader cache: every GXP program translated for this

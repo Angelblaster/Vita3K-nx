@@ -25,6 +25,7 @@
 #include <pugixml.hpp>
 
 #include <cstring>
+#include <fstream>
 #include <vector>
 
 namespace np::trophy {
@@ -352,6 +353,17 @@ bool Context::get_trophy_set(std::string &name, std::string &detail) {
     return !name.empty() && !detail.empty();
 }
 
+static bool file_has_content(const fs::path &path, const std::vector<uint8_t> &content) {
+    std::error_code ec;
+    if (fs::file_size(path, ec) != content.size() || ec)
+        return false;
+
+    std::ifstream file(path, std::ios::binary);
+    std::vector<uint8_t> existing(content.size());
+    file.read(reinterpret_cast<char *>(existing.data()), static_cast<std::streamsize>(existing.size()));
+    return file && existing == content;
+}
+
 int Context::install_trophy_conf(IOState *io, const fs::path &vita_fs_path, const std::string &np_com_id) {
     auto trophy_conf_path = device::construct_normalized_path(VitaIoDevice::ux0, "user/" + io->user_id + "/trophy/conf/" + np_com_id);
 
@@ -366,6 +378,10 @@ int Context::install_trophy_conf(IOState *io, const fs::path &vita_fs_path, cons
         copy_file_data_from_trophy_file(file.filename.c_str(), &buf[0], &size);
 
         auto trophy_conf_file = trophy_conf_path + file.filename;
+        // the files only change with the game, rewriting them on every launch is slow on some file systems
+        if (file_has_content(expand_path(*io, trophy_conf_file.c_str(), vita_fs_path), buf))
+            continue;
+
         const SceUID trophy_conf_id = open_file(*io, trophy_conf_file.c_str(), SCE_O_WRONLY | SCE_O_CREAT, IO_MODE_WRITABLE, vita_fs_path, "install_trophy_context");
 
         write_file(trophy_conf_id, buf.data(), size, *io, "install_trophy_context");
@@ -426,9 +442,11 @@ np::trophy::ContextHandle create_trophy_context(NpState &np, IOState *io, const 
             context.comm_id = *custom_comm;
             context.trophy_file_stream = trophy_file;
             context.trophy_progress_output_file_path = trophy_progress_save_file;
+            context.trophy_detail_xml.clear();
             context.valid = true;
 
             new_context = &context;
+            break;
         }
     }
 
@@ -459,7 +477,7 @@ np::trophy::ContextHandle create_trophy_context(NpState &np, IOState *io, const 
 }
 
 np::trophy::Context *get_trophy_context(NpTrophyState &state, const np::trophy::ContextHandle handle) {
-    if (handle < 0 || handle > static_cast<np::trophy::ContextHandle>(state.contexts.size())) {
+    if (handle <= 0 || handle > static_cast<np::trophy::ContextHandle>(state.contexts.size())) {
         return nullptr;
     }
 
@@ -467,7 +485,7 @@ np::trophy::Context *get_trophy_context(NpTrophyState &state, const np::trophy::
 }
 
 bool destroy_trophy_context(NpTrophyState &state, const np::trophy::ContextHandle handle) {
-    if (handle < 0 || handle > static_cast<np::trophy::ContextHandle>(state.contexts.size())) {
+    if (handle <= 0 || handle > static_cast<np::trophy::ContextHandle>(state.contexts.size())) {
         return false;
     }
 

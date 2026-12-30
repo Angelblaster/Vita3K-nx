@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <renderer/completion.h>
 #include <renderer/deko3d/types.h>
 
 #include <gxm/types.h>
@@ -30,8 +31,6 @@
 #include <mutex>
 #include <optional>
 #include <unordered_map>
-
-struct SwsContext;
 
 namespace renderer::deko3d {
 
@@ -73,11 +72,14 @@ struct CastedTexture {
     // holds the words before they are resized
     Image raw_copy_image;
     uint64_t scene_timestamp = 0;
+    // written_scene of the surface in the copy, 0 if the surface was drawn to after it
+    uint64_t written_scene = 0;
     uint32_t cropped_x = 0;
     uint32_t cropped_y = 0;
     uint32_t cropped_width = 0;
     uint32_t cropped_height = 0;
     SceGxmColorBaseFormat format;
+    Swizzle swizzle = rgba_mapping;
     // one half of the texels, at the size of the surface
     bool is_word_copy = false;
     // view with the opposite gamma, BLANK_IMAGE_SLOT if there is none
@@ -118,6 +120,8 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     int32_t written_y1 = 0;
 
     SceGxmColorBaseFormat format;
+    // The format with the component order of the last scene, the image can have more components (get_image_format)
+    SceGxmColorFormat guest_format;
     Swizzle swizzle;
 
     Ptr<void> data;
@@ -178,18 +182,33 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     bool write_watch_armed = false;
     bool write_watch_covers_all = false;
 #endif
+};
 
-    // pointer to decoder used for surface sync (if necessary)
-    SwsContext *sws_context = nullptr;
+// What the completion thread needs of a surface to write it back, as the render thread goes on with the surface meanwhile
+struct SyncedSurface {
+    Ptr<void> data;
+    uint32_t total_bytes;
+    uint32_t stride_bytes;
+    uint16_t width;
+    uint16_t height;
+    // with the component order it was copied with
+    SceGxmColorFormat format;
+    DkImageFormat image_format;
+};
 
-    ColorSurfaceCacheInfo() = default;
-    ~ColorSurfaceCacheInfo();
+// What a copy of the image of a surface holds
+HostPixels get_host_pixels(SceGxmColorFormat format, DkImageFormat image_format);
+
+// The depth or the stencil of an image, with the component order of a texture
+struct DepthStencilView {
+    uint32_t slot;
+    DkDsSource source;
+    Swizzle mapping;
 };
 
 struct DepthSurfaceView {
     Image image;
-    uint32_t depth_slot = BLANK_IMAGE_SLOT;
-    uint32_t stencil_slot = BLANK_IMAGE_SLOT;
+    std::vector<DepthStencilView> views;
     // used so that we copy the depth stencil at most once per scene
     uint64_t scene_timestamp;
     uint32_t delta_col;
@@ -210,9 +229,8 @@ struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
     bool depth_content_stored = true;
     Address last_scene_color_addr = 0;
 
-    // used when reading from this depth stencil in a shader with texture viewport enabled
-    uint32_t depth_slot = BLANK_IMAGE_SLOT;
-    uint32_t stencil_slot = BLANK_IMAGE_SLOT;
+    // used when reading from the whole surface in a shader
+    std::vector<DepthStencilView> views;
 
     // used when texture viewport is not enabled
     std::vector<DepthSurfaceView> read_surfaces;
@@ -256,14 +274,15 @@ struct SurfaceRetrieveResult {
     uint32_t raw_slot = BLANK_IMAGE_SLOT;
 };
 
-using CallbackRequestFunction = std::function<void()>;
-
 class DKSurfaceCache {
 private:
     DKState &state;
 
-    // only have 64 color surfaces and 64 depth surfaces allocated at most at a given time
+    // only have 64 large color surfaces and 64 depth surfaces allocated at most at a given time
     static constexpr uint32_t max_surfaces_allowed = 64;
+    // Small color surfaces are often textures that a game draws once and samples much later: Plants vs. Zombies has its
+    // icons there, ModNation Racers more than 150 parts of a track.
+    static constexpr uint32_t max_small_surfaces = 256;
     static constexpr uint32_t max_cube_surfaces = 8;
 
     std::vector<CubeSurfaceCacheInfo> cube_surfaces;
@@ -272,6 +291,10 @@ private:
     std::map<Address, SceGxmColorBaseFormat> phase_view_surfaces;
 
     void copy_word(ColorSurfaceCacheInfo &info, const Image &destination, uint32_t word);
+
+    // The rows of a typeless copy go through it. The GPU makes these copies one after the other, so they share it.
+    Block typeless_buffer;
+    bool reserve_typeless_buffer(uint32_t size);
 
     std::map<Address, ColorSurfaceCacheInfo *> color_address_lookup;
 
@@ -285,17 +308,13 @@ private:
     lru::Queue<ColorSurfaceCacheInfo> color_surface_queue;
     lru::Queue<DepthStencilSurfaceCacheInfo> ds_surface_queue;
 
-    // contains the addresses of the surfaces that are the target
-    // of a transfer operation from a surface in the GPU in the current frame
-    std::vector<Address> cpu_surfaces_changed;
-
     // surface read back for a transfer
     std::vector<uint32_t> transfer_pixels;
     const Image *transfer_source_image = nullptr;
     uint64_t transfer_source_scene = ~0ULL;
     Address transfer_source_address = 0;
 
-    // held while the wait thread converts a surface
+    // for the generations and the synced hash of the surfaces
     std::mutex post_sync_mutex;
 
     DKRenderTarget *target = nullptr;
@@ -310,12 +329,14 @@ private:
     // before the scene
     void clear_color_image(const Image &image);
     void clear_depth_stencil_image(const Image &image);
+    void set_stencil_address(DepthStencilSurfaceCacheInfo &info, Ptr<void> stencil_data);
+    uint32_t retrieve_depth_stencil_view(const Image &image, std::vector<DepthStencilView> &views, DkDsSource source, const Swizzle &mapping);
 
     // Shows what the game wrote itself to the memory of a surface: copies a part of it to the image, before the scene
     bool load_guest_content(const MemState &mem, ColorSurfaceCacheInfo &info, DkScissor region);
     // looks for new guest writes in a small surface that is not drawn every frame
     bool update_guest_content(const MemState &mem, ColorSurfaceCacheInfo &info, bool watch_triggered = false);
-    // compares guest memory against the last synced hash under post_sync_mutex
+    // compares guest memory against the last synced hash
     bool check_synced_surface_dirty(const MemState &mem, ColorSurfaceCacheInfo &info, uint64_t scene_timestamp);
 #ifdef VITA3K_IDENTITY_MEMORY
     bool write_watch_enabled = false;
@@ -323,6 +344,14 @@ private:
     bool consume_write_watch(ColorSurfaceCacheInfo &info);
     void disarm_write_watch(ColorSurfaceCacheInfo &info, MemState *mem = nullptr);
 #endif
+
+    // On the completion thread, before it writes to the memory of a surface: empty if the surface was destroyed since
+    std::optional<SyncedSurface> begin_write_back(ColorSurfaceCacheInfo &info, uint32_t generation, SceGxmColorFormat format);
+    // and once the memory has everything the surface had
+    void end_write_back(const MemState &mem, ColorSurfaceCacheInfo &info, uint32_t generation, uint32_t sync_generation, const SyncedSurface &surface);
+
+    // the image of the render target, for a scene without a color surface
+    SurfaceRetrieveResult get_target_color();
 
     void update_rendered_extent(ColorSurfaceCacheInfo &surface);
     uint32_t retrieve_alternate_view(ColorSurfaceCacheInfo &info, DkImageFormat format, const Swizzle &mapping);
@@ -351,19 +380,15 @@ public:
     void retrieve_scene_targets(MemState &mem, SceGxmColorSurface *color, SceGxmDepthStencilSurface *depth_stencil,
         SurfaceRetrieveResult &color_result, SurfaceRetrieveResult &ds_result, uint32_t &width, uint32_t &height);
 
-    // Check if the address is one of a used surface
-    // If it is the case, this function returns true, moves the callback
-    // synchronize the surface back to the RAM then only call the callback
-    // if this call is used for a copy or similar operation set the changed address to the destination
-    // so that subsequent calls to check_for_surface with the target destination also get delayed
-    bool check_for_surface(MemState &mem, Address source_address, CallbackRequestFunction &callback, Address target_address, uint32_t source_size = 0);
+    // A transfer reads from the address: what scene ends left on the GPU of the surface there is written back first
+    void store_transfer_source(Address source_address, uint32_t source_size);
     // Called when a transfer writes to address without going through its surface, if it has one
     void note_cpu_write(Address address);
     std::map<Address, ColorSurfaceCacheInfo *>::iterator find_color_surface_containing(Address address, uint32_t size);
 
-    // if non-null, the result must be sent with send_surface_sync once its commands are submitted
+    // if non-null, the work of surface_sync_work must be queued once its commands are submitted
     ColorSurfaceCacheInfo *perform_surface_sync(BufferSyncRequest &copy, bool scene_end = false);
-    void send_surface_sync(ColorSurfaceCacheInfo &surface, const BufferSyncRequest &copy);
+    std::optional<HostWork> surface_sync_work(ColorSurfaceCacheInfo &surface, const BufferSyncRequest &copy);
 
     // Called after the render has been done
     void perform_buffer_surface_sync(const MemState &mem, const BufferSyncRequest &request);
@@ -375,10 +400,6 @@ public:
 
     void set_render_target(DKRenderTarget *new_target) {
         target = new_target;
-    }
-
-    void clear_surfaces_changed() {
-        cpu_surfaces_changed.clear();
     }
 
 #ifdef VITA3K_IDENTITY_MEMORY

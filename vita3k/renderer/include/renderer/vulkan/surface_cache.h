@@ -38,7 +38,6 @@ struct PostSurfaceSyncRequest;
 struct VKRenderTarget;
 struct VKState;
 struct Viewport;
-using CallbackRequestFunction = std::function<void()>;
 
 // used for in-shader texture viewport
 struct TextureViewport {
@@ -66,8 +65,7 @@ struct Framebuffer {
     vk::Framebuffer shader_interlock;
     // base color image used by the framebuffer
     vkutil::Image *base_image;
-    uint32_t width;
-    uint32_t height;
+    vk::Extent2D extent;
     vkutil::Image *raw_image = nullptr;
 };
 
@@ -86,6 +84,7 @@ struct CastedTexture {
     uint32_t cropped_width = 0;
     uint32_t cropped_height = 0;
     SceGxmColorBaseFormat format;
+    vk::ComponentMapping swizzle;
     uint32_t mip_levels = 1;
     vk::ImageView mip_view = nullptr;
 };
@@ -126,6 +125,8 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     int32_t written_y1 = 0;
 
     SceGxmColorBaseFormat format;
+    // The format with the component order of the last scene, the image can have more components (get_image_format)
+    SceGxmColorFormat guest_format;
     vk::ComponentMapping swizzle;
 
     Ptr<void> data;
@@ -224,10 +225,16 @@ struct ColorSurfaceCacheInfo : public SurfaceCacheInfo {
     std::optional<BufferSyncRequest> get_synced_range();
 };
 
+// The depth or the stencil of an image, with the component order of a texture
+struct DepthStencilView {
+    vk::ImageView view;
+    vk::ImageAspectFlags aspect;
+    vk::ComponentMapping mapping;
+};
+
 struct DepthSurfaceView {
-    vkutil::Image depth_view;
-    // only contains an image view with the stencil aspect
-    vkutil::Image stencil_view;
+    vkutil::Image image;
+    std::vector<DepthStencilView> views;
     // used so that we copy the depth stencil at most once per scene
     uint64_t scene_timestamp;
     uint32_t delta_col;
@@ -249,8 +256,7 @@ struct DepthStencilSurfaceCacheInfo : public SurfaceCacheInfo {
     Address last_scene_color_addr = 0;
 
     // used when reading from this depth stencil in a shader with texture viewport enabled
-    vk::ImageView depth_view = nullptr;
-    vk::ImageView stencil_view = nullptr;
+    std::vector<DepthStencilView> views;
 
     // used when texture viewport is not enabled
     std::vector<DepthSurfaceView> read_surfaces;
@@ -339,12 +345,6 @@ private:
 
     std::map<std::pair<vk::ImageView, vk::ImageView>, Framebuffer> framebuffer_array;
 
-    // used with check_for_surface
-    // contains the addresses of the surfaces that are the target
-    // of a transfer operation from a surface in the GPU in the current frame
-    // use a vector instead of a set because expect it to be always quite small
-    std::vector<Address> cpu_surfaces_changed;
-
     vkutil::Buffer transfer_readback;
     vkutil::Image transfer_native_image;
     std::vector<uint32_t> transfer_pixels;
@@ -352,8 +352,14 @@ private:
     uint64_t transfer_source_scene = ~0ULL;
     Address transfer_source_address = 0;
 
-    // held by the wait thread while it converts a surface
+    // held by the completion thread while it converts a surface, for the generations and the synced hash too
     std::mutex post_sync_mutex;
+#ifdef __SWITCH__
+    // on the completion thread, before the memory of a surface is written: false if the surface was destroyed since
+    bool begin_write_back(ColorSurfaceCacheInfo &info, uint32_t generation);
+    // and once the memory has everything the surface had
+    void end_write_back(const MemState &mem, ColorSurfaceCacheInfo &info, uint32_t generation, uint32_t sync_generation);
+#endif
 
     VKRenderTarget *target = nullptr;
     ColorSurfaceCacheInfo *last_written_surface = nullptr;
@@ -387,6 +393,8 @@ private:
     uint32_t get_surface_mip_levels(vk::Format format, uint32_t width, uint32_t height);
     void generate_mipmaps(vkutil::Image &image, uint32_t mip_levels);
     vk::ImageView retrieve_alternate_view(ColorSurfaceCacheInfo &info, vk::Format format, vk::ComponentMapping mapping, uint32_t levels, bool sampled_only);
+    vk::ImageView retrieve_depth_stencil_view(vk::Image image, std::vector<DepthStencilView> &views, vk::ImageAspectFlags aspect, vk::ComponentMapping mapping);
+    void set_stencil_address(DepthStencilSurfaceCacheInfo &info, Ptr<void> stencil_data);
 
 public:
     void note_scene_draw_rect(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
@@ -440,12 +448,8 @@ public:
         vk::RenderPass standard_render_pass, vk::RenderPass interlock_render_pass, vk::ImageView &color_view,
         vk::ImageView &color_storage_view, vk::ImageView &ds_view);
 
-    // Check if the address is one of a used surface
-    // If it is the case, this function returns true, moves the callback
-    // synchronize the surface back to the RAM then only call the callback
-    // if this call is used for a copy or similar operation set the changed address to the destination
-    // so that subsequent calls to check_for_surface with the target destination also get delayed
-    bool check_for_surface(MemState &mem, Address source_address, CallbackRequestFunction &callback, Address target_address, uint32_t source_size = 0);
+    // A transfer reads from the address: what scene ends left on the GPU of the surface there is written back first
+    void store_transfer_source(Address source_address, uint32_t source_size);
     // Called when a transfer writes to address without going through its surface, if it has one
     void note_cpu_write(Address address);
     // The surface whose allocation contains [address, address + size), for a read that starts part
@@ -460,7 +464,7 @@ public:
     // on the GPU.
     void note_texture_memory_read(const SceGxmTexture &texture);
 
-    // If non-null, the return value must be sent as a PostSurfaceSyncRequest.
+    // If non-null, what it copied must still be brought to guest memory (VKState::push_surface_sync).
     // scene_end: the scene that drew the current color surface is ending
     // (surface-sync-max-pixels applies).
     ColorSurfaceCacheInfo *perform_surface_sync(bool scene_end = false);
@@ -488,10 +492,6 @@ public:
 
     void set_render_target(VKRenderTarget *new_target) {
         target = new_target;
-    }
-
-    void clear_surfaces_changed() {
-        cpu_surfaces_changed.clear();
     }
 
 #ifdef VITA3K_IDENTITY_MEMORY

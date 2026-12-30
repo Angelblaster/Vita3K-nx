@@ -26,6 +26,7 @@
 #include <SPIRV/GLSL.std.450.h>
 #include <features/state.h>
 
+#include <bit>
 #include <bitset>
 
 namespace shader::usse::utils {
@@ -240,14 +241,8 @@ static spv::Function *make_fx10_pack_func(spv::Builder &b, const SpirvUtilFuncti
     // Get function parameter id (input vector)
     spv::Id extracted = fx10_pack_func->getParamId(0);
 
-    // Clamp input float vector to range [-2.0, 2.0]
-    // This ensures values fit in signed 10-bit FX10 format range
-    spv::Id min_val = create_constant_vector_or_scalar(b, b.makeFloatConstant(-2.f), 3);
-    spv::Id max_val = create_constant_vector_or_scalar(b, b.makeFloatConstant(2.f), 3);
-    spv::Id clamped = b.createBuiltinCall(vec3_f32, utils.std_builtins, GLSLstd450FClamp, { extracted, min_val, max_val });
-
-    // Convert clamped float vector to signed 10-bit integer vector (normalized)
-    spv::Id int_vec = convert_to_int(b, utils, clamped, DataType::C10, true);
+    // Convert the float vector to a signed 10-bit integer vector (normalized), clamped to [-2.0, 2.0]
+    spv::Id int_vec = convert_to_int(b, utils, extracted, DataType::C10, true);
 
     // Bitcast int vector to unsigned vector for safe bitwise operations
     spv::Id int_vec_u = b.createUnaryOp(spv::OpBitcast, vec3_u32, int_vec);
@@ -495,28 +490,68 @@ static spv::Function *make_f16_pack_func(spv::Builder &b, const SpirvUtilFunctio
         decorations, &f16_pack_func_block);
     b.setupFunctionDebugInfo(f16_pack_func, "pack2xF16", { type_f32_v2 }, { "to_pack" });
 
-    f16_pack_func->addParamPrecision(0, spv::DecorationRelaxedPrecision);
     spv::Id extracted = f16_pack_func->getParamId(0);
 
-    if (features.saturate_f16) {
-        // Saturate rather than overflow to Inf (the Vita's F16 stores do; MotoGP 14's
-        // bike was black). NaN stays NaN. From Vita3K-Plus (nckstwrt).
-        const spv::Id half_max = b.makeFloatConstant(65504.0f);
-        const spv::Id half_min = b.makeFloatConstant(-65504.0f);
-        const spv::Id saturated = b.createBuiltinCall(type_f32_v2, utils.std_builtins, GLSLstd450FClamp,
-            { extracted, b.makeCompositeConstant(type_f32_v2, { half_min, half_min }), b.makeCompositeConstant(type_f32_v2, { half_max, half_max }) });
-        const spv::Id is_nan = b.createUnaryOp(spv::OpIsNan, b.makeVectorType(b.makeBoolType(), 2), extracted);
-        extracted = b.createTriOp(spv::OpSelect, type_f32_v2, is_nan, extracted, saturated);
+    // A Vita packs a finite value too large for a half to the largest half (65504) instead of
+    // infinity, though a value that rounds up to 65536 still gives infinity, and packs a NaN to
+    // 0x7FFF with its sign. Other values round to the nearest half. The checks use the bits of the
+    // value, so that no fast math can drop them.
+    // This is done with high accuracy only: on a Vega iGPU it doubled the GPU time of a frame (the clamp alone took a
+    // third more), for values that differ from the host's conversion only past 65504 or in the bits of a NaN.
+    if (!features.emulate_vita_precision) {
+        if (features.use_f16_conversion) {
+            b.addCapability(spv::CapabilityFloat16);
+            extracted = b.createUnaryOp(spv::OpBitcast, type_f32, b.createUnaryOp(spv::OpFConvert, b.makeVectorType(b.makeFloatType(16), 2), extracted));
+        } else {
+            extracted = b.createUnaryOp(spv::OpBitcast, type_f32, b.createBuiltinCall(type_ui32, utils.std_builtins, GLSLstd450PackHalf2x16, { extracted }));
+        }
+        b.makeReturn(false, extracted);
+        b.setBuildPoint(last_build_point);
+        return f16_pack_func;
     }
+
+    const spv::Id type_ui32_v2 = b.makeVectorType(type_ui32, 2);
+    const spv::Id type_bool_v2 = b.makeVectorType(b.makeBoolType(), 2);
+    const auto uvec2_constant = [&](std::uint32_t value) {
+        const spv::Id scalar = b.makeUintConstant(value);
+        return b.makeCompositeConstant(type_ui32_v2, { scalar, scalar });
+    };
+    const spv::Id bits = b.createUnaryOp(spv::OpBitcast, type_ui32_v2, extracted);
+    const spv::Id magnitude = b.createBinOp(spv::OpBitwiseAnd, type_ui32_v2, bits, uvec2_constant(0x7FFFFFFF));
+    const spv::Id infinity = uvec2_constant(0x7F800000);
+    const spv::Id too_large = b.createBinOp(spv::OpLogicalAnd, type_bool_v2,
+        b.createBinOp(spv::OpUGreaterThanEqual, type_bool_v2, magnitude, uvec2_constant(0x47800000)), // 65536.0f
+        b.createBinOp(spv::OpULessThan, type_bool_v2, magnitude, infinity));
+    const spv::Id is_nan = b.createBinOp(spv::OpUGreaterThan, type_bool_v2, magnitude, infinity);
+    // The largest half as a float, with the sign of the value
+    const spv::Id largest = b.createUnaryOp(spv::OpBitcast, type_f32_v2,
+        b.createBinOp(spv::OpBitwiseOr, type_ui32_v2,
+            b.createBinOp(spv::OpBitwiseAnd, type_ui32_v2, bits, uvec2_constant(0x80000000)), uvec2_constant(0x477FE000)));
+    extracted = b.createTriOp(spv::OpSelect, type_f32_v2, too_large, largest, extracted);
 
     if (features.use_f16_conversion) {
         b.addCapability(spv::CapabilityFloat16);
         const spv::Id type_f16_v2 = b.makeVectorType(b.makeFloatType(16), 2);
         extracted = b.createUnaryOp(spv::OpFConvert, type_f16_v2, extracted);
+        extracted = b.createUnaryOp(spv::OpBitcast, type_ui32, extracted);
     } else {
         // use packHalf2x16
         extracted = b.createBuiltinCall(type_ui32, utils.std_builtins, GLSLstd450PackHalf2x16, { extracted });
     }
+
+    // Each half of the result, with 0x7FFF and the sign for a NaN
+    const spv::Id halves = b.createBinOp(spv::OpShiftRightLogical, type_ui32_v2,
+        b.createCompositeConstruct(type_ui32_v2, { extracted, extracted }),
+        b.makeCompositeConstant(type_ui32_v2, { b.makeUintConstant(0), b.makeUintConstant(16) }));
+    const spv::Id nan_halves = b.createBinOp(spv::OpBitwiseOr, type_ui32_v2,
+        b.createBinOp(spv::OpBitwiseAnd, type_ui32_v2,
+            b.createBinOp(spv::OpShiftRightLogical, type_ui32_v2, bits, uvec2_constant(16)), uvec2_constant(0x8000)),
+        uvec2_constant(0x7FFF));
+    const spv::Id fixed_halves = b.createBinOp(spv::OpBitwiseAnd, type_ui32_v2,
+        b.createTriOp(spv::OpSelect, type_ui32_v2, is_nan, nan_halves, halves), uvec2_constant(0xFFFF));
+    extracted = b.createBinOp(spv::OpBitwiseOr, type_ui32,
+        b.createCompositeExtract(fixed_halves, type_ui32, 0),
+        b.createBinOp(spv::OpShiftLeftLogical, type_ui32, b.createCompositeExtract(fixed_halves, type_ui32, 1), b.makeUintConstant(16)));
     extracted = b.createUnaryOp(spv::OpBitcast, type_f32, extracted);
 
     b.makeReturn(false, extracted);
@@ -566,14 +601,14 @@ static spv::Function *make_fetch_memory_func_for_array(spv::Builder &b, spv::Id 
     spv::Id rem_in_bits = b.createBinOp(spv::OpIMul, type_i32, rem, eight_cst);
     spv::Id rem_inv_in_bits = b.createBinOp(spv::OpIMul, type_i32, rem_inv, eight_cst);
 
-    spv::Id src = b.createLoad(utils::create_access_chain(b, spv::StorageClassStorageBuffer, buffer_container, { b.makeIntConstant(info.index_in_container), base_vector, base_offset }), spv::NoPrecision);
+    spv::Id src = b.createLoad(utils::create_access_chain(b, b.getStorageClass(buffer_container), buffer_container, { b.makeIntConstant(info.index_in_container), base_vector, base_offset }), spv::NoPrecision);
 
     spv::Id friend_offset = b.createBinOp(spv::OpIAdd, type_i32, base_offset, one_cst);
     spv::Id friend_vector = b.createBinOp(spv::OpIAdd, type_i32, base_vector, b.createBinOp(spv::OpSDiv, type_i32, friend_offset, b.makeIntConstant(4)));
 
     friend_offset = b.createBinOp(spv::OpSRem, type_i32, friend_offset, four_cst);
 
-    spv::Id src_friend = b.createLoad(utils::create_access_chain(b, spv::StorageClassStorageBuffer, buffer_container, { b.makeIntConstant(info.index_in_container), friend_vector, friend_offset }), spv::NoPrecision);
+    spv::Id src_friend = b.createLoad(utils::create_access_chain(b, b.getStorageClass(buffer_container), buffer_container, { b.makeIntConstant(info.index_in_container), friend_vector, friend_offset }), spv::NoPrecision);
     spv::Id src_casted = b.createUnaryOp(spv::OpBitcast, type_ui32, src);
     spv::Id src_friend_casted = b.createUnaryOp(spv::OpBitcast, type_ui32, src_friend);
 
@@ -604,7 +639,7 @@ static spv::Function *make_fetch_uniform_word_func(spv::Builder &b, const SpirvS
     const spv::Id word = b.createBinOp(spv::OpShiftRightArithmetic, type_i32, fetch_func->getParamId(0), b.makeIntConstant(2));
     const spv::Id vector = b.createBinOp(spv::OpShiftRightArithmetic, type_i32, word, b.makeIntConstant(2));
     const spv::Id component = b.createBinOp(spv::OpBitwiseAnd, type_i32, word, b.makeIntConstant(3));
-    const spv::Id pointer = utils::create_access_chain(b, buffer_storage_class(params), params.buffer_container, { b.makeIntConstant(0), vector, component });
+    const spv::Id pointer = utils::create_access_chain(b, b.getStorageClass(params.buffer_container), params.buffer_container, { b.makeIntConstant(0), vector, component });
     b.makeReturn(false, b.createLoad(pointer, spv::NoPrecision));
     b.setBuildPoint(last_build_point);
 
@@ -766,13 +801,13 @@ void store_memory(spv::Builder &b, const SpirvShaderParameters &params, SpirvUti
             spv::Builder::If match(b.createBinOp(spv::OpLogicalAnd, boolean, aligned, in_range), spv::SelectionControlMaskNone, b);
             const auto relative = b.createBinOp(spv::OpISub, i32, address, begin);
             const auto word = b.createBinOp(spv::OpSDiv, i32, relative, b.makeIntConstant(4));
-            const auto ptr = create_access_chain(b, spv::StorageClassStorageBuffer, params.buffer_container,
+            const auto ptr = create_access_chain(b, b.getStorageClass(params.buffer_container), params.buffer_container,
                 { b.makeIntConstant(buffer.index_in_container),
                     b.createBinOp(spv::OpSDiv, i32, word, b.makeIntConstant(4)),
                     b.createBinOp(spv::OpSRem, i32, word, b.makeIntConstant(4)) });
             b.createStore(data, ptr);
             const auto global_word = b.createBinOp(spv::OpSDiv, i32, address, b.makeIntConstant(4));
-            const auto dirty = create_access_chain(b, spv::StorageClassStorageBuffer, params.buffer_container,
+            const auto dirty = create_access_chain(b, b.getStorageClass(params.buffer_container), params.buffer_container,
                 { b.makeIntConstant(params.buffer_dirty_member),
                     b.createBinOp(spv::OpSDiv, i32, global_word, b.makeIntConstant(32)) });
             const auto bit = b.createBinOp(spv::OpShiftLeftLogical, u32, b.makeUintConstant(1),
@@ -1076,13 +1111,14 @@ static spv::Id apply_modifiers(spv::Builder &b, const SpirvUtilFunctions &utils,
 
     // Apply modifier flags
     if (flags & shader::usse::RegisterFlags::Negative) {
+        // Negate the value
         if (is_int || is_uint) {
             const spv::Id c0 = is_int ? b.makeIntConstant(0) : b.makeUintConstant(0);
             const std::vector<spv::Id> ops(num_comp, c0);
             result = b.createBinOp(spv::OpISub, dest_type, (num_comp == 1) ? c0 : b.makeCompositeConstant(dest_type, ops), result);
         } else {
-            // Subtracting a float from zero turns -0 into +0, and the sign of a zero decides the
-            // sign of a reciprocal taken from it, so negate rather than subtract.
+            // Flip the sign: 0 - x would give 0 and not -0 for 0. Soul Sacrifice divides by the negated range of its fog,
+            // 0 when a page of the book turns, and the sign of the infinity decides between no fog and nothing but fog
             result = b.createUnaryOp(spv::OpFNegate, dest_type, result);
         }
     }
@@ -1125,7 +1161,7 @@ static spv::Id load_indexed_uniforms(spv::Builder &b, const SpirvShaderParameter
         const spv::Id word = add(offset, delta + static_cast<int>(params.block_reg_word) - static_cast<int>(params.block_reg_start));
         const spv::Id vector = b.createBinOp(spv::OpShiftRightArithmetic, i32, word, b.makeIntConstant(2));
         const spv::Id component = b.createBinOp(spv::OpBitwiseAnd, i32, word, b.makeIntConstant(3));
-        const spv::Id pointer = create_access_chain(b, buffer_storage_class(params), params.buffer_container, { b.makeIntConstant(0), vector, component });
+        const spv::Id pointer = create_access_chain(b, b.getStorageClass(params.buffer_container), params.buffer_container, { b.makeIntConstant(0), vector, component });
         return b.createLoad(pointer, spv::NoPrecision);
     };
     if (params.literal_regs.empty() && !utils.secattr_written)
@@ -1278,7 +1314,7 @@ spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunc
                                                  : (integral_unsigned ? b.makeUintConstant(0) : b.makeFloatConstant(0.0f));
 
             const spv::Id is_front = b.createLoad(params.front_facing_id, spv::NoPrecision);
-            spv::Id flag = b.createTriOp(spv::OpSelect, scalar_type, is_front, one, zero);
+            spv::Id flag = b.createTriOp(spv::OpSelect, scalar_type, is_front, zero, one);
 
             const auto comp_count = dest_mask_to_comp_count(dest_mask);
             if (comp_count > 1) {
@@ -1361,34 +1397,16 @@ spv::Id load(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFunc
                 if (swizz_val >= 4)
                     return handle_unexpect_swizzle(op.swizzle[num]);
 
-                float value = 0.f;
-                switch (swizz_val) {
-                case 1:
-                    value = usse::f16_constant_table_bank1[op.num];
-                    break;
+                // The four halves of the two words
+                const uint32_t word = (swizz_val < 2) ? usse::f32_constant_table_bank_0_raw[op.num] : usse::f32_constant_table_bank_1_raw[op.num];
+                const uint16_t half = static_cast<uint16_t>(word >> (16 * (swizz_val % 2)));
 
-                case 2:
-                    value = usse::f16_constant_table_bank2[op.num];
-                    break;
-
-                case 3:
-                    value = usse::f16_constant_table_bank3[op.num];
-                    break;
-
-                default:
-                    value = usse::f16_constant_table_bank0[op.num];
-                    break;
-                }
-
-                if (integral_unsigned || integral_signed) {
-                    uint16_t value_int = util::encode_flt16(value);
-                    if (integral_unsigned)
-                        return b.makeUintConstant(value_int);
-                    else
-                        return b.makeIntConstant(static_cast<int16_t>(value));
-                } else {
-                    return b.makeFloatConstant(value);
-                }
+                if (integral_unsigned)
+                    return b.makeUintConstant(half);
+                else if (integral_signed)
+                    return b.makeIntConstant(static_cast<int16_t>(half));
+                else
+                    return b.makeFloatConstant(util::decode_flt16(half));
             };
 
             for (int i = 0; i < 4; i++) {
@@ -1842,21 +1860,25 @@ void store(spv::Builder &b, const SpirvShaderParameters &params, SpirvUtilFuncti
     // But for unit size smaller than float, we have to start from the beginning in float unit.
     const int num_comp_in_float = get_packed_component_count(dest.type);
     nearest_swizz_on = nearest_swizz_on / num_comp_in_float * num_comp_in_float;
+    // and stop after the last word written: the words after it keep their bits
+    int last_swizz_on = nearest_swizz_on;
+    for (int i = 3; i >= 0; i--) {
+        if (dest_mask & (1 << i)) {
+            last_swizz_on = i;
+            break;
+        }
+    }
 
     if (dest.type != DataType::F32) {
+        if (!dest_mask)
+            return;
+
         std::vector<spv::Id> composites;
         spv::Id vec_comp_type = utils::unwrap_type(b, b.getTypeId(source));
         int source_value_taken_count = 0;
-        int last_swizz_on = 4;
-        if (dest.type == DataType::F16 || raw_f16_lanes) {
-            if (!dest_mask)
-                return;
-            while (!(dest_mask & (1 << (last_swizz_on - 1))))
-                last_swizz_on--;
-        }
 
         // We need to pack source
-        for (auto i = 0; i < last_swizz_on - nearest_swizz_on; i += num_comp_in_float) {
+        for (auto i = 0; i < last_swizz_on + 1 - nearest_swizz_on; i += num_comp_in_float) {
             // Shuffle to get the type out
             std::vector<spv::Id> ops;
             for (auto j = 0; j < num_comp_in_float; j++) {
@@ -2088,61 +2110,23 @@ spv::Id convert_to_int(spv::Builder &b, const SpirvUtilFunctions &utils, spv::Id
     const auto target_comp_type = is_uint ? b.makeUintType(32) : b.makeIntType(32);
     const auto target_type = b.isVector(opr) ? b.makeVectorType(target_comp_type, comp_count) : target_comp_type;
 
-    if (normal) {
-        const float constant_range = get_int_normalize_range_constants(type);
-        const spv::Id normalizer = b.makeFloatConstant(constant_range);
-        const auto normalizer_vec = create_constant_vector_or_scalar(b, normalizer, comp_count);
-        const bool is_fx10 = type == DataType::C10; // fx10 range is [-2,2]
-        const auto range_begin_vec = create_constant_vector_or_scalar(b, b.makeFloatConstant(is_uint ? 0.f : (is_fx10 ? -2.f : -1.f)), comp_count);
-        const auto range_end_vec = create_constant_vector_or_scalar(b, b.makeFloatConstant(is_fx10 ? 2.f : 1.f), comp_count);
+    const float largest = get_int_normalize_range_constants(type);
+    // Scaled values are from -1 to 1, or from -2 to 2 for fixed point with 10 bits
+    const float range_end = !normal ? largest : (type == DataType::C10 ? 2.f : 1.f);
+    const float range_begin = is_uint ? 0.f : (normal ? -range_end : -largest - 1.f);
+    const auto constant = [&](float value) {
+        return create_constant_vector_or_scalar(b, b.makeFloatConstant(value), comp_count);
+    };
 
-        // opr = round(clamp(opr * norm), -1, 1)
-        opr = b.createBuiltinCall(opr_type, utils.std_builtins, GLSLstd450FClamp, { opr, range_begin_vec, range_end_vec });
-        opr = b.createBinOp(spv::OpFMul, opr_type, opr, normalizer_vec);
-        opr = b.createBuiltinCall(opr_type, utils.std_builtins, GLSLstd450Round, { opr });
-    } else {
-        // An unscaled conversion of a value outside the destination's range wrapped through the
-        // field instead of saturating, so bound the operand first.
-        float lo = 0.0f;
-        float hi = 0.0f;
-        switch (type) {
-        case DataType::UINT8:
-            hi = 255.0f;
-            break;
-        case DataType::INT8:
-            lo = -128.0f;
-            hi = 127.0f;
-            break;
-        case DataType::UINT16:
-            hi = 65535.0f;
-            break;
-        case DataType::INT16:
-            lo = -32768.0f;
-            hi = 32767.0f;
-            break;
-        case DataType::UINT32:
-            hi = 4294967295.0f;
-            break;
-        case DataType::INT32:
-            lo = -2147483648.0f;
-            hi = 2147483647.0f;
-            break;
-        default:
-            break;
-        }
-        if (lo != hi) {
-            const auto lower = create_constant_vector_or_scalar(b, b.makeFloatConstant(lo), comp_count);
-            const auto upper = create_constant_vector_or_scalar(b, b.makeFloatConstant(hi), comp_count);
-            const spv::Id value = opr;
-            opr = b.createBuiltinCall(opr_type, utils.std_builtins, GLSLstd450FClamp, { opr, lower, upper });
-            if (!is_uint) {
-                // The clamp turns NaN into the lower bound, it converts to 0.
-                const spv::Id is_nan = b.createUnaryOp(spv::OpIsNan, make_vector_or_scalar_type(b, b.makeBoolType(), comp_count), value);
-                const spv::Id zero = create_constant_vector_or_scalar(b, b.makeFloatConstant(0.0f), comp_count);
-                opr = b.createTriOp(spv::OpSelect, opr_type, is_nan, zero, opr);
-            }
-        }
+    if (!is_uint) {
+        // A NaN gives 0, also for unsigned integers, where it is the lower bound
+        const spv::Id bool_type = b.isVector(opr) ? b.makeVectorType(b.makeBoolType(), comp_count) : b.makeBoolType();
+        opr = b.createTriOp(spv::OpSelect, opr_type, b.createUnaryOp(spv::OpIsNan, bool_type, opr), constant(0.f), opr);
     }
+    opr = b.createBuiltinCall(opr_type, utils.std_builtins, GLSLstd450NClamp, { opr, constant(range_begin), constant(range_end) });
+    if (normal)
+        opr = b.createBinOp(spv::OpFMul, opr_type, opr, constant(largest));
+    opr = b.createBuiltinCall(opr_type, utils.std_builtins, GLSLstd450RoundEven, { opr });
 
     if (!is_uint) {
         opr = b.createUnaryOp(spv::OpConvertFToS, target_type, opr);

@@ -27,11 +27,14 @@ struct EmuEnvState;
 struct GxmState;
 
 namespace gxm {
+// Depth/stencil.
+inline bool is_float_depth_format(SceGxmDepthStencilFormat format) {
+    return format == SCE_GXM_DEPTH_STENCIL_FORMAT_DF32 || format == SCE_GXM_DEPTH_STENCIL_FORMAT_DF32_S8
+        || format == SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M || format == SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M_S8;
+}
+
 // Color.
 SceGxmColorBaseFormat get_base_format(SceGxmColorFormat src);
-// Which component of the fragment output a one-channel colour surface stores, or -1 when the
-// surface stores red (and so needs no move) or has more than one channel.
-int one_channel_source_component(SceGxmColorFormat src);
 size_t bits_per_pixel(SceGxmColorBaseFormat base_format);
 size_t get_stride_in_bytes(const SceGxmColorFormat src, const std::size_t stride_in_pixels);
 

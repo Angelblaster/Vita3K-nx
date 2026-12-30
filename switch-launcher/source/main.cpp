@@ -9,7 +9,6 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 #include <SDL2/SDL_image.h>
-#include <curl/curl.h>
 
 #include <cstdarg>
 #include <cstdio>
@@ -19,27 +18,27 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
-#include <map>
 #include <unordered_map>
 #include <deque>
 #include <iterator>
 #include <array>
 #include <climits>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <algorithm>
 #include <functional>
 #include <initializer_list>
+#include <memory>
 #include <atomic>
 #include <mutex>
-#include <set>
+#include <optional>
 #include <thread>
 #include <condition_variable>
 #include <unordered_set>
 #include <utility>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
-#include <dirent.h>
 #include <unistd.h>
 
 #include "archivescan.h"
@@ -47,26 +46,26 @@
 #include "griddb.h"
 #include "tinyxml2.h"
 #include "forwarder.h"
+#include "file_ops.h"
 #include "firmware.h"
 #include "modules.h"
 #include "launcher_update.h"
 #include "localization.h"
 #include "storage.h"
+#include "lsfg/dll.hpp"
 #include "ui_audio.h"
+#include "ui_image.h"
 #include "ui_kit.h"
+#include "ui_text.h"
 #include <touch/controller_mapping.h>
 
-// ---------------------------------------------------------------------------
-// paths
-// ---------------------------------------------------------------------------
-// Switch face buttons vs SDL's Xbox naming: Nintendo A=SDL B, B=SDL A, X=SDL Y.
+// SDL names the buttons after the Xbox's.
 #define BTN_CONFIRM  SDL_CONTROLLER_BUTTON_B  // Nintendo A
 #define BTN_CANCEL   SDL_CONTROLLER_BUTTON_A  // Nintendo B
 #define BTN_X        SDL_CONTROLLER_BUTTON_Y  // Nintendo X
 #define BTN_Y        SDL_CONTROLLER_BUTTON_X  // Nintendo Y
 
-// All under sdmc:/switch/vita3k/ (the emulator hardcodes the same dir). On the
-// Switch's case-insensitive FS "vita3k" and "Vita3K" are the same folder.
+// (the emulator has the same folders)
 static const char *DATA_DIR    = "sdmc:/switch/vita3k";
 static const char *LAUNCHER_INI= "sdmc:/switch/vita3k/launcher.ini"; // launcher's own prefs (sort, griddb key)
 static const char *COVERS_DIR  = "sdmc:/switch/vita3k/covers";
@@ -100,11 +99,11 @@ static const char *INSTALLED_RELEASE_TAG_KEY = "Wrapper/InstalledReleaseTagNX2";
 #else
 static const char *INSTALLED_RELEASE_TAG_KEY = "Wrapper/InstalledReleaseTag";
 #endif
+// Why an update could not be put in place: that happens after the UI has closed, so the next start shows it.
+static const char *UPDATE_ERROR_KEY = "Wrapper/UpdateError";
 static const char *FRONTEND_REQUEST = "sdmc:/switch/vita3k/.frontend_request"; // one-shot request surviving a clean Application restart
 
-// ---------------------------------------------------------------------------
-// flat "Section/Key = value" ini store (global launcher.ini + per-game override)
-// ---------------------------------------------------------------------------
+// Files of "Section/Key = value" lines: launcher.ini, and one for a game with settings of its own
 struct KV { std::string k, v; };
 struct Store {
   std::vector<KV> kv;
@@ -125,26 +124,15 @@ static std::string trim(const std::string &s) {
   return s.substr(a, b - a + 1);
 }
 
-// Consume the request left by Vita3K before appletRestartProgram(). The restart
-// intentionally discards the old process/argv, so this is the only state carried
-// into the pristine launcher process. Always remove a file we opened: malformed
-// or stale requests must never become a permanent startup action.
-struct FrontendRequest {
-  bool present = false;
-};
-
-static FrontendRequest consumeFrontendRequest() {
-  FrontendRequest request;
+// Left by the emulator before it restarts the program: the library, not the shortcut's game again.
+static bool consumeFrontendRequest() {
   FILE *f = fopen(FRONTEND_REQUEST, "r");
-  if (!f) return request;
-  char magic[64] = {0}, action[32] = {0}, title[64] = {0};
-  bool ok = fgets(magic,sizeof(magic),f) && fgets(action,sizeof(action),f) && fgets(title,sizeof(title),f);
+  if (!f) return false;
+  char magic[64] = {0}, action[32] = {0};
+  const bool read = fgets(magic,sizeof(magic),f) && fgets(action,sizeof(action),f);
   fclose(f);
   remove(FRONTEND_REQUEST);
-  if (!ok || trim(magic)!="VITA3K_FRONTEND_REQUEST_V1") return request;
-  if (trim(action)!="launcher") return request;
-  request.present=true;
-  return request;
+  return read && trim(magic)=="VITA3K_FRONTEND_REQUEST_V1" && trim(action)=="launcher";
 }
 static void ensureStoreIndex(const Store &s){
   if(s.indexedSize==s.kv.size())return;
@@ -153,7 +141,7 @@ static void ensureStoreIndex(const Store &s){
   s.indexedSize=s.kv.size();
 }
 static void invalidateStoreIndex(Store &s){s.index.clear();s.indexedSize=SIZE_MAX;}
-static const char *storeGet(Store &s, const char *key, const char *def) {
+static const char *storeGet(const Store &s, const char *key, const char *def) {
   ensureStoreIndex(s);const auto found=s.index.find(key);
   return found==s.index.end()?def:s.kv[found->second].v.c_str();
 }
@@ -183,8 +171,8 @@ static void storeLoad(Store &s, const char *path) {
   if (!recoverAtomicFile(path)) return;
   FILE *f = fopen(path, "r");
   if (!f) return;
-  // Whole-line reads: the module picker stores a comma-joined list that can run
-  // past any fixed buffer, and a split line would corrupt the store.
+  // (the list of modules has no limit)
+  setvbuf(f, nullptr, _IOFBF, 64 * 1024);
   std::string line;
   for (;;) {
     const int c = fgetc(f);
@@ -227,9 +215,7 @@ static bool regularFileExists(const std::string &path) {
   return queryRegularFile(path,exists)&&exists;
 }
 
-// How many CPU cores this process may actually use. The NPDM of whatever
-// launched us decides it: a shortcut built by the installer grants all four,
-// while the album-applet path grants three and leaves core 3 unused.
+// As many as the loader has: four from a HOME Menu shortcut, three from the album.
 static int allowedCpuCores() {
 #ifdef __SWITCH2__
   return nx2CoreCount();
@@ -262,6 +248,18 @@ static bool lsfgDllInstalled() {
     checked=now?now:1;
   }
   return installed;
+}
+
+// Whether half precision (FP16) does something: Lossless Scaling 3.3 and later have no shaders for it.
+static bool lsfgDllHasFp16() {
+  static bool has=false;
+  static Uint32 checked=0;
+  const Uint32 now=SDL_GetTicks();
+  if(!checked||now-checked>=1000){
+    has=lsfg::dll_has_half_precision(regularFileExists(LSFG_SHARED_DLL_FILE)?LSFG_SHARED_DLL_FILE:LSFG_DLL_FILE);
+    checked=now?now:1;
+  }
+  return has;
 }
 
 static bool recoverAtomicFile(const std::string &path) {
@@ -314,9 +312,10 @@ static bool writeAtomicText(const std::string &path, const std::string &text) {
   return true;
 }
 
+static constexpr std::string_view STORE_HEADER = "# Vita3K launcher\n";
 static bool storeSave(Store &s, const char *path) {
   mkdir(DATA_DIR, 0777);
-  std::string text = "# Vita3K launcher\n";
+  std::string text(STORE_HEADER);
   for (auto &e : s.kv) text += e.k + " = " + e.v + "\n";
   return writeAtomicText(path, text);
 }
@@ -329,9 +328,7 @@ static const char *iniGet(const char *key, const char *def) {
 }
 static void iniSet(const char *key, const char *val) { storeSet(*g_active, key, val); }
 
-// ---------------------------------------------------------------------------
-// settings model (data-driven; one renderer drives every settings screen)
-// ---------------------------------------------------------------------------
+// The settings' pages. The values are those of config.yml.
 enum OType { OT_CHOICE, OT_RANGE, OT_SUBMENU, OT_TEXT, OT_STATUS, OT_MULTI };
 struct Choice { const char *label, *val; };
 struct Opt {
@@ -351,12 +348,9 @@ struct Opt {
 #define O_CHOICEG(l,k,c,d,gk,go) { l, k, OT_CHOICE, c, (int)(sizeof(c)/sizeof(*c)), 0,0,0, d, 0, gk, go }
 #define O_RANGEG(l,k,lo,hi,s,d,gk,go) { l, k, OT_RANGE, nullptr,0, lo,hi,s, d, 0, gk, go }
 #define O_TEXT(l,k,d)          { l, k, OT_TEXT, nullptr,0, 0,0,0, d, 0, nullptr, nullptr }
-#define O_TEXTG(l,k,d,gk,go)   { l, k, OT_TEXT, nullptr,0, 0,0,0, d, 0, gk, go }
 #define O_STATUS(l,k)           { l, k, OT_STATUS, nullptr,0, 0,0,0, nullptr, 0, nullptr, nullptr }
 #define O_MULTIG(l,k,d,gk,go)   { l, k, OT_MULTI, nullptr,0, 0,0,0, d, 0, gk, go }
 
-// Vita3K settings. Values are the literal strings written into config.yml
-// (see vita3k/config/include/config/config.h). Bools are yaml "true"/"false".
 static const Choice C_bool[]     = { {"Off","false"}, {"On","true"} };
 static const Choice C_gyroSource[] = { {"Right Joy-Con","right"}, {"Left Joy-Con","left"} };
 #ifdef __SWITCH2__
@@ -394,8 +388,10 @@ static const Choice C_fsrSharpness[] = {
   {"1.5","1.5"}, {"1.6","1.6"}, {"1.7","1.7"}, {"1.8","1.8"}, {"1.9","1.9"}, {"2.0","2.0"},
 };
 static const Choice C_aniso[]    = { {"Off","1"}, {"2x","2"}, {"4x","4"}, {"8x","8"}, {"16x","16"} };
-// GPU memory mapping (config key values from renderer.cpp); unmappable ranges silently fall back from External host to Double buffer.
+#ifdef __SWITCH2__
+// (what can't be mapped falls back from External host to Double buffer)
 static const Choice C_memmap[]   = { {"External host","external-host"}, {"Double buffer","double-buffer"}, {"Disabled","disabled"} };
+#endif
 static const Choice C_analog[]   = { {"0.5x","0.5"}, {"1.0x","1.0"}, {"1.5x","1.5"}, {"2.0x","2.0"} };
 static const Choice C_reartouch[]= { {"Off","off"}, {"ZL + touchscreen","zl"}, {"ZR + touchscreen","zr"}, {"Front and rear together","both"} };
 static const Choice C_touchMode[]= { {"Off","off"}, {"Rear preset","rear"}, {"Custom","custom"} };
@@ -420,6 +416,7 @@ static const Choice C_launcherLanguage[] = { {"System","system"}, {"English","en
 static const Choice C_gridColumns[] = { {"3","3"}, {"4","4"}, {"5","5"}, {"6","6"}, {"7","7"}, {"8","8"} };
 static const Choice C_gridRows[] = { {"1","1"}, {"2","2"}, {"3","3"} };
 static const Choice C_startPage[] = { {"Recent","recent"}, {"All games","all"}, {"Favorites","favorites"} };
+static const Choice C_lsfgModel[] = { {"LSFG 3.1","3"}, {"LSFG 4","4"} };
 static const Choice C_lsfgMode[] = { {"Adaptive","adaptive"}, {"Fixed","fixed"} };
 static const Choice C_lsfgMult[] = { {"2x","2"}, {"3x","3"}, {"4x","4"} };
 static const Choice C_lsfgTarget[] = {
@@ -457,6 +454,8 @@ enum { SCR_FRAMEGEN, SCR_EMULATION, SCR_GRAPHICS, SCR_AUDIO, SCR_SYSTEM, SCR_NET
 static const Opt S_framegen[] = {
   O_CHOICE("LSFG", "switch-lsfg-enabled", C_bool, "false"),
   O_STATUS("Lossless.dll", "lsfg-dll"),
+  O_CHOICEG("Model", "switch-lsfg-model", C_lsfgModel,
+            "3", "switch-lsfg-enabled", "false"),
   O_CHOICEG("Mode", "switch-lsfg-mode", C_lsfgMode,
             "adaptive", "switch-lsfg-enabled", "false"),
   O_CHOICEG("Multiplier", "switch-lsfg-multiplier", C_lsfgMult,
@@ -479,8 +478,6 @@ static const Opt S_framegen[] = {
   O_CHOICE("MAKO SMAA", "switch-mako-smaa", C_bool, "false"),
 };
 
-// Emulation: module loading plus CPU execution (-> config.yml). The module list
-// is only consulted when the mode is not Automatic, so the picker is gated on it.
 #ifdef __SWITCH2__
 static constexpr char CPU_BOOST_KEY[]="switch-keep-cpu-boost";
 // GameShare (Minus on a game): the other console plays with this one, or alone. The core gets it as an
@@ -495,16 +492,20 @@ static const Opt S_emulation[] = {
   O_CHOICE("Modules mode",      "modules-mode",  C_modules, "0"),
   O_MULTIG("Manual module list", "lle-modules",  "", "modules-mode", "0"),
   O_CHOICE("CPU optimisations", "cpu-opt",       C_bool,    "true"),
+  O_CHOICE("Hardware video decoding", "switch-hardware-video", C_bool, "false"),
   O_CHOICE("Accurate thread scheduling", "accurate-thread-scheduling", C_bool, "false"),
   O_STATUS("Allowed CPU cores", "cpu-cores"),
   O_RANGE("File loading delay (ms)", "file-loading-delay", 0, 30, 1, "0"),
 };
-// GPU / Graphics (-> config.yml). All three renderers live in one unified NRO.
 static const Opt S_graphics[] = {
   O_CHOICE("Renderer",                "backend-renderer",            C_backend, DEFAULT_BACKEND),
   O_CHOICE("GL Thread",               "switch-gl-thread",            C_bool,    "true"),
   O_CHOICE("Resolution scale",        "resolution-multiplier",      C_resmult, "1.0"),
+#ifdef __SWITCH2__   // (the core has its own values for these on the first Switch)
   O_CHOICE("Memory mapping",          "memory-mapping",             C_memmap,  "external-host"),
+  O_CHOICE("Texture cache",           "texture-cache",              C_bool,    "true"),
+  O_CHOICE("Shader cache",            "shader-cache",               C_bool,    "true"),
+#endif
   O_CHOICE("High accuracy",           "high-accuracy",              C_bool,    "false"),
   O_CHOICE("Full-precision shaders",  "force-full-precision",       C_bool,    "false"),
   O_CHOICE("Screen filter",           "screen-filter",              C_filter,  "Bilinear"),
@@ -513,10 +514,8 @@ static const Opt S_graphics[] = {
   O_CHOICE("VSync",                   "v-sync",                     C_bool,    "true"),
   O_CHOICE("Anisotropic filtering",   "anisotropic-filtering",      C_aniso,   "1"),
   O_CHOICE("Disable surface sync",    "disable-surface-sync",       C_bool,    "true"),
-  O_CHOICE("Texture cache",           "texture-cache",              C_bool,    "true"),
   O_CHOICE("Async pipeline compile",  "async-pipeline-compilation", C_bool,    "true"),
   O_CHOICE("Show compiling shaders",  "show-compile-shaders",       C_bool,    "true"),
-  O_CHOICE("Shader cache",            "shader-cache",               C_bool,    "true"),
   O_CHOICE("Direct SPIR-V",           "spirv-shader",               C_bool,    "false"),
   O_CHOICE("Import textures",         "import-textures",            C_bool,    "false"),
   O_CHOICE("Export textures",         "export-textures",            C_bool,    "false"),
@@ -526,12 +525,10 @@ static const Opt S_graphics[] = {
   O_CHOICE("Overlay detail",          "performance-overlay-detail",   C_perfdetail, "0"),
   O_CHOICE("Overlay position",        "performance-overlay-position", C_perfpos,    "0"),
 };
-// Audio (-> config.yml).
 static const Opt S_audio[] = {
   O_RANGE ("Audio volume",      "audio-volume",  0, 100, 5, "100"),
   O_CHOICE("NGS audio support", "ngs-enable",    C_bool,    "true"),
 };
-// System (-> config.yml).
 static const Opt S_system[] = {
   O_CHOICE("System language",   "sys-lang",        C_syslang, "1"),
   O_CHOICE("Enter button",      "sys-button",      C_sysbtn,  "1"),
@@ -539,7 +536,6 @@ static const Opt S_system[] = {
   O_CHOICE("Time format",       "sys-time-format", C_timefmt, "0"),
   O_CHOICE("PS TV mode",        "pstv-mode",       C_bool,    "false"),
 };
-// Network (-> config.yml).
 static const Opt S_network[] = {
   O_CHOICE("HTTP enable",              "http-enable",            C_bool,      "true"),
   O_RANGE ("HTTP timeout attempts",    "http-timeout-attempts",  0, 200,  5,  "50"),
@@ -550,8 +546,6 @@ static const Opt S_network[] = {
   O_CHOICE("Skip PSN network check",   "netcheck-offline",       C_bool,      "false"),
   O_RANGE ("Ad-hoc address index",     "adhoc-addr",             0, 16,   1,  "0"),
 };
-// Controller (-> config.yml). The direct libnx input path consumes these Switch
-// settings; SDL controller bind arrays remain unused on Horizon.
 static const Opt S_controller[] = {
   O_CHOICE("Disable motion",      "disable-motion",               C_bool,      "false"),
   O_CHOICEG("Gyro source",        "switch-gyro-source",           C_gyroSource, "right", "disable-motion", "true"),
@@ -573,7 +567,7 @@ static const Opt S_touch[] = {
   O_CHOICE("Rear touch modifier", "switch-rear-touch", C_reartouch, "zl"),
 };
 
-// Launcher-only preferences. These keys never enter Vita3K's config.yml.
+// (these are not in config.yml)
 static const Opt S_launcher[] = {
   O_CHOICE("Language",          "Wrapper/Language",       C_launcherLanguage, "system"),
   O_CHOICE("Theme",             "Wrapper/Theme",          C_launcherTheme, "xmb"),
@@ -593,19 +587,19 @@ static const Opt S_launcher[] = {
   O_CHOICE("Check updates at boot", "Wrapper/CheckUpdatesOnStartup", C_bool, "true"),
   O_TEXT("SteamGridDB API key", "Wrapper/SteamGridDBKey", ""),
 };
-struct Screen { const char *title; const Opt *opts; int n; bool binds; };
+struct Screen { const char *title; const Opt *opts; int n; };
 static const Screen g_screens[SCR_COUNT] = {
-  { "Frame Generation",  S_framegen,   (int)(sizeof(S_framegen)/sizeof(Opt)),   false },
-  { "Emulation",         S_emulation,  (int)(sizeof(S_emulation)/sizeof(Opt)),  false },
-  { "GPU / Graphics",    S_graphics,   (int)(sizeof(S_graphics)/sizeof(Opt)),   false },
-  { "Audio",             S_audio,      (int)(sizeof(S_audio)/sizeof(Opt)),      false },
-  { "System",            S_system,     (int)(sizeof(S_system)/sizeof(Opt)),     false },
-  { "Network",           S_network,    (int)(sizeof(S_network)/sizeof(Opt)),    false },
-  { "Controller",        S_controller, (int)(sizeof(S_controller)/sizeof(Opt)), false },
-  { "Touch controls",    S_touch,      (int)(sizeof(S_touch)/sizeof(Opt)),      false },
+  { "Frame Generation",  S_framegen,   (int)(sizeof(S_framegen)/sizeof(Opt)) },
+  { "Emulation",         S_emulation,  (int)(sizeof(S_emulation)/sizeof(Opt)) },
+  { "GPU / Graphics",    S_graphics,   (int)(sizeof(S_graphics)/sizeof(Opt)) },
+  { "Audio",             S_audio,      (int)(sizeof(S_audio)/sizeof(Opt)) },
+  { "System",            S_system,     (int)(sizeof(S_system)/sizeof(Opt)) },
+  { "Network",           S_network,    (int)(sizeof(S_network)/sizeof(Opt)) },
+  { "Controller",        S_controller, (int)(sizeof(S_controller)/sizeof(Opt)) },
+  { "Touch controls",    S_touch,      (int)(sizeof(S_touch)/sizeof(Opt)) },
 };
 
-// commit every managed option of the active store (so what was shown persists)
+// Every option of the active store gets the value that its page shows.
 static void commitAll() {
   for (int s = 0; s < SCR_COUNT; s++)
     for (int i = 0; i < g_screens[s].n; i++) {
@@ -622,8 +616,12 @@ static void commitAll() {
 // Effective launch settings: per-game override > global > default.
 static std::vector<KV> buildEffectiveSettings(const std::string &gameKey) {
   Store perGame;
-  if (!gameKey.empty())
-    storeLoad(perGame, (std::string(GAMECFG_DIR) + "/" + gameKey + ".ini").c_str());
+  if (!gameKey.empty()) {
+    const std::string path = std::string(GAMECFG_DIR) + "/" + gameKey + ".ini";
+    storeLoad(perGame, path.c_str());
+    // The core leaves out its own fixes for a game that has this file. Until 1.5.2 just looking at the settings made one.
+    if (perGame.kv.empty()) remove(path.c_str());
+  }
   std::vector<KV> out;
   for (int s = 0; s < SCR_COUNT; s++)
     for (int i = 0; i < g_screens[s].n; i++) {
@@ -656,8 +654,7 @@ static std::vector<KV> buildEffectiveSettings(const std::string &gameKey) {
 
 static std::vector<std::string> splitCsv(const std::string &value);
 
-// Write sdmc:/switch/vita3k/config.yml (flat "key: value" YAML) from the effective
-// settings. Vita3K fills any unspecified option from its own defaults on load.
+// config.yml, which the emulator reads. What it doesn't have gets the emulator's default.
 static bool writeConfigYml(const std::vector<KV> &eff) {
   std::string text = "# Written by the Vita3K launcher\n";
   std::string modules;
@@ -670,8 +667,7 @@ static bool writeConfigYml(const std::vector<KV> &eff) {
     }
     text += e.k + ": " + e.v + "\n";
   }
-  // lle-modules has to be a real YAML sequence: yaml-cpp throws on a scalar and
-  // Vita3K then discards the entire config file rather than just this key.
+  // (anything but a sequence makes yaml-cpp throw, and Vita3K then ignores the whole file)
   text += "lle-modules: [";
   bool firstModule = true;
   for (const std::string &name : splitCsv(modules)) {
@@ -680,13 +676,9 @@ static bool writeConfigYml(const std::vector<KV> &eff) {
     firstModule = false;
   }
   text += "]\n";
-  // Vector-typed keys the launcher doesn't edit -> empty YAML lists, so the
-  // emulator keeps its default controller mapping.
+  // (the default mapping)
   text += "controller-binds: []\ncontroller-axis-binds: []\n";
-  // The emulator picks a user of its own when none is selected, but the launcher
-  // rewrites config.yml on every launch, so an explicit choice has to be restated.
-  // Emitted only when set: a bare "user-id:" parses as YAML null, and as<std::string>
-  // then throws, which makes Vita3K discard the whole config file rather than one key.
+  // (without a value, this would throw as well)
   const std::string selectedUser = storeGet(g_global, "Wrapper/UserId", "");
   if (!selectedUser.empty())
     text += "user-id: " + selectedUser + "\n";
@@ -695,23 +687,12 @@ static bool writeConfigYml(const std::vector<KV> &eff) {
   return writeAtomicText(CONFIG_YML, text);
 }
 
-// ---------------------------------------------------------------------------
-// SDL / assets
-// ---------------------------------------------------------------------------
 static SDL_Window   *g_win = nullptr;
 static SDL_Renderer *g_ren = nullptr;
-// The system font, opened at the sizes the pages use.
-static PlFontData g_fontData{};
-static std::map<int, TTF_Font*> g_fonts;
-// The console's Korean font, behind the font of the language at every size: see splitTextRuns.
-static PlFontData g_fallbackFontData{};
-static std::map<int, TTF_Font*> g_fallbackFonts;
-static PlSharedFontType g_loadedFontType=PlSharedFontType_Total;
 static SDL_Texture  *g_logo = nullptr;
 static int SW = 1280, SH = 720;
 static int g_outputW = 1280, g_outputH = 720;
 static float g_uiScale = 1.0f;
-static float g_fontScale = 1.0f;
 static bool g_presentVsync = false;
 static int g_launcherRotation = 0;
 static bool g_launcherPortrait = false;
@@ -722,7 +703,6 @@ static bool g_ttfReady = false;
 static bool g_imgReady = false;
 static bool g_plReady = false;
 static bool g_networkReady = false;
-static bool g_griddbReady = false;
 
 static std::atomic_bool g_storageWorkerCancel{false};
 static std::thread g_storageWorker;
@@ -956,105 +936,7 @@ static void fillRect(int x,int y,int w,int h, SDL_Color c){
   SDL_SetRenderDrawColor(g_ren,c.r,c.g,c.b,c.a);SDL_RenderFillRectF(g_ren,&rect);
 }
 
-struct TextKey {
-  TTF_Font *font;
-  Uint32 color;
-  std::string text;
-  bool operator==(const TextKey &other) const {
-    return font == other.font && color == other.color && text == other.text;
-  }
-};
-
-struct TextKeyHash {
-  size_t operator()(const TextKey &key) const {
-    size_t hash = std::hash<std::string>{}(key.text);
-    hash ^= std::hash<TTF_Font *>{}(key.font) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-    hash ^= std::hash<Uint32>{}(key.color) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
-    return hash;
-  }
-};
-
-struct TextEntry {
-  SDL_Texture *texture;
-  float width;
-  float height;
-  size_t bytes;
-  Uint64 use;
-  float lift;   // how far above the line of its font the texture starts (text with a taller fallback font)
-};
-
-struct MetricKey {
-  TTF_Font *font;
-  std::string text;
-  bool operator==(const MetricKey &other) const { return font == other.font && text == other.text; }
-};
-
-struct MetricKeyHash {
-  size_t operator()(const MetricKey &key) const {
-    size_t hash = std::hash<std::string>{}(key.text);
-    return hash ^ (std::hash<TTF_Font *>{}(key.font) + 0x9e3779b9 + (hash << 6) + (hash >> 2));
-  }
-};
-
-struct MetricEntry { int width; Uint64 use; };
-
-static std::unordered_map<TextKey, TextEntry, TextKeyHash> g_textCache;
-static std::unordered_map<MetricKey, MetricEntry, MetricKeyHash> g_metricCache;
-static size_t g_textCacheBytes = 0;
-static Uint64 g_textUseSerial = 0;
-static constexpr size_t TEXT_CACHE_LIMIT = 512;
-static constexpr size_t TEXT_CACHE_BYTES = 12 * 1024 * 1024;   // for text up to 1080p: see textCacheBytes
-static constexpr size_t METRIC_CACHE_LIMIT = 2048;
-
-static Uint32 packColor(SDL_Color color) {
-  return (Uint32)color.r | ((Uint32)color.g << 8) | ((Uint32)color.b << 16) | ((Uint32)color.a << 24);
-}
-
-static void rememberTextMetric(TTF_Font *font, const std::string &text, int width) {
-  MetricKey key{font, text};
-  auto found = g_metricCache.find(key);
-  if (found != g_metricCache.end()) {
-    found->second.width = width;
-    found->second.use = ++g_textUseSerial;
-    return;
-  }
-  if (g_metricCache.size() >= METRIC_CACHE_LIMIT) {
-    auto victim = g_metricCache.begin();
-    for (auto it = std::next(g_metricCache.begin()); it != g_metricCache.end(); ++it)
-      if (it->second.use < victim->second.use) victim = it;
-    g_metricCache.erase(victim);
-  }
-  g_metricCache.emplace(std::move(key), MetricEntry{width, ++g_textUseSerial});
-}
-
-// Text textures are at output resolution: scale the 1080p budget by area.
-static size_t textCacheBytes() {
-  const float scale = std::max(1.5f, g_fontScale) / 1.5f;
-  return (size_t)((float)TEXT_CACHE_BYTES * scale * scale);
-}
-static void evictTextEntries(size_t incomingBytes) {
-  const size_t budget = textCacheBytes();
-  while (!g_textCache.empty() &&
-         (g_textCache.size() >= TEXT_CACHE_LIMIT || g_textCacheBytes > budget - incomingBytes)) {
-    auto victim = g_textCache.begin();
-    for (auto it = std::next(g_textCache.begin()); it != g_textCache.end(); ++it)
-      if (it->second.use < victim->second.use) victim = it;
-    SDL_DestroyTexture(victim->second.texture);
-    g_textCacheBytes -= victim->second.bytes;
-    g_textCache.erase(victim);
-  }
-}
-
-static void clearTextCaches() {
-  for (auto &entry : g_textCache) SDL_DestroyTexture(entry.second.texture);
-  g_textCache.clear();
-  g_metricCache.clear();
-  g_textCacheBytes = 0;
-  g_textUseSerial = 0;
-}
-
 static void applyLauncherAppearance() {
-  LauncherTheme previous = g_launcherTheme;
   const char *theme = storeGet(g_global, "Wrapper/Theme", "xmb");
   const bool classic = !strcmp(theme, "classic");
   if(!classic && strcmp(theme,"xmb"))storeSet(g_global,"Wrapper/Theme","xmb");
@@ -1079,8 +961,6 @@ static void applyLauncherAppearance() {
   }
 
   ui::SetAnimations(g_uiAnimations);
-  if (previous != g_launcherTheme && g_ren)
-    clearTextCaches();
 }
 
 static void ensureGlowTexture() {
@@ -1115,7 +995,6 @@ static void drawGlow(float x,float y,float radius,Uint8 red,Uint8 green,Uint8 bl
   SDL_SetTextureAlphaMod(g_glowTexture,alpha);
   SDL_RenderCopy(g_ren,g_glowTexture,nullptr,&destination);
 }
-
 
 static Uint8 blendChannel(Uint8 first,Uint8 second,float amount) {
   return (Uint8)(first+(second-first)*std::clamp(amount,0.f,1.f));
@@ -1230,8 +1109,6 @@ static void drawXmbBackground(float time) {
   drawXmbSparkles(time);
 }
 
-
-
 static void drawClassicBackground();
 
 static void drawGradient(const SDL_Rect &rect,SDL_Color first,SDL_Color last,bool horizontal=false){
@@ -1252,154 +1129,8 @@ static void clearUiBackground(){
   if(g_glowTexture){SDL_SetTextureColorMod(g_glowTexture,255,255,255);SDL_SetTextureAlphaMod(g_glowTexture,255);}
 }
 
-// Layout uses 720p coordinates; text textures retain the output resolution.
-static int fontMetric(int pixels){ return (int)std::ceil(pixels/g_fontScale); }
-
-static TTF_Font *fontAt(int size){
-  auto [font,added]=g_fonts.try_emplace(size,nullptr);
-  if(added&&g_fontData.address)
-    if(SDL_RWops *data=SDL_RWFromConstMem(g_fontData.address,(int)g_fontData.size))
-      font->second=TTF_OpenFontRW(data,1,(int)std::lround(size*g_fontScale));
-  return font->second;
-}
-static TTF_Font *fallbackFontAt(int size){
-  auto [font,added]=g_fallbackFonts.try_emplace(size,nullptr);
-  if(added&&g_fallbackFontData.address)
-    if(SDL_RWops *data=SDL_RWFromConstMem(g_fallbackFontData.address,(int)g_fallbackFontData.size))
-      font->second=TTF_OpenFontRW(data,1,(int)std::lround(size*g_fontScale));
-  return font->second;
-}
-
-// The font of the language (the console's standard font, or a Chinese one) has no Hangul. The console's Korean
-// font stands behind it, so that a Korean interface, and the Korean name of a game or of a file in any language,
-// are drawn: such text is cut into runs, each in the font that has its characters, on one baseline.
-struct TextRun { TTF_Font *font; std::string text; };
-
-static bool fontHasGlyph(TTF_Font *font,Uint32 codepoint){
-#if SDL_TTF_VERSION_ATLEAST(2,0,18)
-  return TTF_GlyphIsProvided32(font,codepoint)!=0;
-#else
-  return codepoint<=0xffff&&TTF_GlyphIsProvided(font,(Uint16)codepoint)!=0;
-#endif
-}
-// False when the font draws the whole text itself, which is the case of all text without Hangul.
-static bool splitTextRuns(TTF_Font *font,TTF_Font *fallback,const char *text,std::vector<TextRun> &runs){
-  if(!fallback) return false;
-  const unsigned char *bytes=(const unsigned char *)text;
-  size_t size=0; bool ascii=true;
-  for(;bytes[size];size++) if(bytes[size]>=0x80) ascii=false;
-  if(ascii) return false;   // every font of the console has ASCII
-  runs.clear();
-  TTF_Font *current=nullptr; size_t start=0;
-  for(size_t i=0;i<size;){
-    const unsigned char lead=bytes[i];
-    size_t length=lead<0x80?1:(lead&0xe0)==0xc0?2:(lead&0xf0)==0xe0?3:(lead&0xf8)==0xf0?4:1;
-    if(i+length>size) length=1;
-    for(size_t j=1;j<length;j++) if((bytes[i+j]&0xc0)!=0x80){ length=1; break; }
-    Uint32 codepoint=lead;
-    if(length==2) codepoint=((Uint32)(lead&0x1f)<<6)|(bytes[i+1]&0x3f);
-    else if(length==3) codepoint=((Uint32)(lead&0x0f)<<12)|((Uint32)(bytes[i+1]&0x3f)<<6)|(bytes[i+2]&0x3f);
-    else if(length==4) codepoint=((Uint32)(lead&0x07)<<18)|((Uint32)(bytes[i+1]&0x3f)<<12)|
-                                 ((Uint32)(bytes[i+2]&0x3f)<<6)|(bytes[i+3]&0x3f);
-    TTF_Font *wanted=font;
-    // a space stays in the run it follows, so that a Korean sentence is one run
-    if(codepoint==' '&&current&&fontHasGlyph(current,codepoint)) wanted=current;
-    else if(!fontHasGlyph(font,codepoint)&&fontHasGlyph(fallback,codepoint)) wanted=fallback;
-    if(wanted!=current){
-      if(current) runs.push_back({current,std::string(text+start,i-start)});
-      current=wanted; start=i;
-    }
-    i+=length;
-  }
-  if(current) runs.push_back({current,std::string(text+start,size-start)});
-  return runs.size()>1||(runs.size()==1&&runs[0].font!=font);
-}
-static int textRunsWidth(const std::vector<TextRun> &runs){
-  int total=0;
-  for(const TextRun &run:runs){
-    int width=0,height=0;
-    if(TTF_SizeUTF8(run.font,run.text.c_str(),&width,&height)==0) total+=width;
-  }
-  return total;
-}
-// One surface for the runs, on the baseline of `font`. `lift` is how far above the line of `font` the surface
-// starts, which is not zero when the fallback font is the taller one.
-static SDL_Surface *renderTextRuns(TTF_Font *font,const std::vector<TextRun> &runs,SDL_Color color,int &lift){
-  const int baseline=TTF_FontAscent(font);
-  int above=baseline,below=TTF_FontHeight(font)-baseline,width=0;
-  std::vector<SDL_Surface*> surfaces; surfaces.reserve(runs.size());
-  for(const TextRun &run:runs){
-    SDL_Surface *surface=TTF_RenderUTF8_Blended(run.font,run.text.c_str(),color);
-    surfaces.push_back(surface);
-    if(!surface) continue;
-    const int ascent=TTF_FontAscent(run.font);
-    above=std::max(above,ascent); below=std::max(below,surface->h-ascent); width+=surface->w;
-  }
-  SDL_Surface *target=width>0?SDL_CreateRGBSurfaceWithFormat(0,width,above+below,32,SDL_PIXELFORMAT_ARGB8888):nullptr;
-  if(target){
-    SDL_FillRect(target,nullptr,0);
-    int x=0;
-    for(size_t index=0;index<runs.size();index++){
-      SDL_Surface *surface=surfaces[index];
-      if(!surface) continue;
-      SDL_Rect destination={x,above-TTF_FontAscent(runs[index].font),surface->w,surface->h};
-      SDL_SetSurfaceBlendMode(surface,SDL_BLENDMODE_NONE);   // a copy, with its alpha
-      SDL_BlitSurface(surface,nullptr,target,&destination);
-      x+=surface->w;
-    }
-  }
-  for(SDL_Surface *surface:surfaces) if(surface) SDL_FreeSurface(surface);
-  lift=above-baseline;
-  return target;
-}
-
-static void drawText(float x,float y,const char*s,int size,SDL_Color c){
-  TTF_Font *f=fontAt(size);
-  if(!f||!s||!*s) return;
-  TextKey key{f,packColor(c),s};
-  auto found=g_textCache.find(key);
-  if(found!=g_textCache.end()){
-    found->second.use=++g_textUseSerial;
-    SDL_FRect d={x,y-found->second.lift,found->second.width,found->second.height};
-    SDL_RenderCopyF(g_ren,found->second.texture,nullptr,&d);
-    return;
-  }
-  std::vector<TextRun> runs; int liftPixels=0;
-  SDL_Surface*sf=splitTextRuns(f,fallbackFontAt(size),s,runs)?renderTextRuns(f,runs,c,liftPixels):TTF_RenderUTF8_Blended(f,s,c);
-  if(!sf) return;
-  SDL_Texture*t=SDL_CreateTextureFromSurface(g_ren,sf);
-  const size_t bytes=(size_t)sf->w*(size_t)sf->h*4;
-  const float w=sf->w/g_fontScale,h=sf->h/g_fontScale;
-  const float lift=liftPixels/g_fontScale;
-  SDL_FreeSurface(sf);
-  if(!t) return;
-  rememberTextMetric(f,s,(int)std::ceil(w));
-  if(bytes<=textCacheBytes()){
-    evictTextEntries(bytes);
-    TextEntry entry{t,w,h,bytes,++g_textUseSerial,lift};
-    auto inserted=g_textCache.emplace(std::move(key),entry);
-    g_textCacheBytes+=bytes;
-    SDL_FRect d={x,y-lift,w,h}; SDL_RenderCopyF(g_ren,inserted.first->second.texture,nullptr,&d);
-  } else {
-    SDL_FRect d={x,y-lift,w,h}; SDL_RenderCopyF(g_ren,t,nullptr,&d); SDL_DestroyTexture(t);
-  }
-}
-static int textWidth(const char*s,int size){
-  TTF_Font *f=fontAt(size);
-  if(!f||!s||!*s) return 0;
-  MetricKey key{f,s}; auto found=g_metricCache.find(key);
-  if(found!=g_metricCache.end()){ found->second.use=++g_textUseSerial; return found->second.width; }
-  int w=0,h=0;
-  std::vector<TextRun> runs;
-  if(splitTextRuns(f,fallbackFontAt(size),s,runs)) w=textRunsWidth(runs);
-  else if(TTF_SizeUTF8(f,s,&w,&h)!=0) return 0;
-  w=fontMetric(w); rememberTextMetric(f,s,w); return w;
-}
-static int textHeight(int size){ TTF_Font *font=fontAt(size); return font?fontMetric(TTF_FontHeight(font)):0; }
-
 static void downloadAllCovers();
 static void downloadCompatibilityDatabase();
-static void rmrf(const std::string &path);
 static bool ensureDirectory(const char *path);
 static const char *tr(const char *text){return LauncherLocalization::Translate(text?text:"").data();}
 static std::string uiText(const char *text);
@@ -1414,7 +1145,7 @@ static bool confirmBox(const char *title, const std::vector<std::string> &lines,
 static bool confirmBoxStatic(const char *title,std::initializer_list<const char*> lines,const char *danger=nullptr);
 static bool promptText(const char *header, const char *initial, char *out, size_t outSize);
 static bool promptTextAdvanced(const char *header,const char *initial,char *out,size_t outSize,
-                               bool password,bool allowEmpty);
+                               bool password,bool allowEmpty,const char *subText=nullptr,const char *guideText=nullptr);
 
 // What popups are drawn over: the page that opened them, without its hints.
 static std::function<void()> g_page;
@@ -1450,14 +1181,10 @@ struct SettingsPage {
 static int dropdown(const SDL_FRect &row,const char *const *labels,int count,int current,
                     bool localizeChoices=false);
 static void beginScreenFx();
-static void drawFadeIn();
 static void firmwareSetupFlow();
-static void drawSetupProgress(int pct,const char *msg,const char *detail=nullptr,bool cancellable=false);
+static void setupScreen();
 static void runUpdateScreen();
-static std::string installedReleaseTag();
 static std::string launcherUpdateStatusText();
-static void pollUpdateNotification();
-static void drawUpdateNotification();
 static SDL_Texture *g_flag[4] = { nullptr, nullptr, nullptr, nullptr }; // [1]=US [2]=EU [3]=JP
 static void fillCircle(int cx,int cy,int r,SDL_Color c){
   SDL_SetRenderDrawColor(g_ren,c.r,c.g,c.b,c.a);
@@ -1490,37 +1217,11 @@ static SDL_Texture *makeFlagTex(int region,int W,int H){
 }
 static void makeFlags(){ g_flag[1]=makeFlagTex(1,36,24); g_flag[2]=makeFlagTex(2,36,24); g_flag[3]=makeFlagTex(3,36,24); }
 
-static PlSharedFontType requestedUiFontType(){
-  const std::string_view language=LauncherLocalization::CurrentLanguage();
-  if(language=="zh-Hans") return PlSharedFontType_ChineseSimplified;
-  if(language=="zh-Hant") return PlSharedFontType_ChineseTraditional;
-  return PlSharedFontType_Standard;
-}
-
-static void closeUiFonts(){
-  clearTextCaches();
-  for(auto &[size,font]:g_fonts) if(font) TTF_CloseFont(font);
-  g_fonts.clear();
-  for(auto &[size,font]:g_fallbackFonts) if(font) TTF_CloseFont(font);
-  g_fallbackFonts.clear();
-}
-
+// The language's font, at the output's resolution.
 static bool loadUiFonts(){
-  const PlSharedFontType requested=requestedUiFontType();
-  if(g_loadedFontType==requested&&g_fontScale==g_uiScale) return true;
-  PlFontData data{};
-  if(R_FAILED(plGetSharedFontByType(&data,requested))||!data.address||!data.size||data.size>INT_MAX) return false;
-  closeUiFonts();
-  g_fontData=data;
-  // The Korean font behind it. Without it the launcher still works, Hangul is just not drawn.
-  PlFontData korean{};
-  if(R_FAILED(plGetSharedFontByType(&korean,PlSharedFontType_KO))||!korean.address||!korean.size||korean.size>INT_MAX)
-    korean={};
-  g_fallbackFontData=korean;
-  g_fontScale=g_uiScale;
-  g_loadedFontType=requested;
+  if(!g_plReady||!ui::OpenFonts(g_ren,LauncherLocalization::CurrentLanguage(),g_uiScale)) return false;
   ui::SetOutput((float)SW,(float)SH,g_uiScale);
-  return fontAt(20)!=nullptr;
+  return true;
 }
 struct FootItem { const char *button; const char *label; };
 
@@ -1661,15 +1362,26 @@ static int g_navHeld=0;
 static Uint32 g_navSince=0,g_navLast=0;
 static Uint32 g_lastUiActivity=0;
 static std::deque<SDL_Event> g_pendingEvents;
-static constexpr Uint32 USB_STATUS_EVENT=SDL_USEREVENT+2;
 static void pumpCoverDecodeResults();
 static void cancelQueuedCoverDecodes();
-static void stopCoverDecodeWorker();
 
-static void storageStatusWake(void*){
-  if(!g_sdlReady)return;
-  SDL_Event event{};event.type=USB_STATUS_EVENT;SDL_PushEvent(&event);
+// While one exists the console doesn't go to sleep by itself: that would cut off the network and USB drives.
+struct StayAwake {
+  StayAwake(){ if(!count++) appletSetMediaPlaybackState(true); }
+  ~StayAwake(){ if(!--count) appletSetMediaPlaybackState(false); }
+  StayAwake(const StayAwake&)=delete;
+  StayAwake &operator=(const StayAwake&)=delete;
+  static inline int count=0;
+};
+
+// Wakes the UI loop, which waits for events, from a worker thread.
+static void wakeUi() {
+  if(!g_sdlReady) return;
+  SDL_Event wake{};
+  wake.type=SDL_USEREVENT;
+  SDL_PushEvent(&wake);
 }
+static void storageStatusWake(void*){ wakeUi(); }
 
 static void openController(int index) {
   if (!g_pad && index >= 0 && SDL_IsGameController(index))
@@ -1685,12 +1397,36 @@ static void closeController() {
   g_navSince = g_navLast = 0;
 }
 
+static void reloadArtwork();
+
+// Docking and undocking change the output's size.
+static void handleOutputSizeChange() {
+  if(!g_ren||!g_win) return;
+  int width=0,height=0;
+  SDL_GetWindowSize(g_win,&width,&height);
+  if(width<1||height<1||(width==g_outputW&&height==g_outputH)) return;
+  // (while a render target is bound, SDL tells that one's size)
+  SDL_Texture *previous=SDL_GetRenderTarget(g_ren);
+  if(previous) SDL_SetRenderTarget(g_ren,nullptr);
+  const int queried=SDL_GetRendererOutputSize(g_ren,&width,&height);
+  if(previous) SDL_SetRenderTarget(g_ren,previous);
+  if(queried!=0||width<1||height<1||(width==g_outputW&&height==g_outputH)) return;
+  g_outputW=width; g_outputH=height;
+  if(!configureLauncherOrientation(g_launcherRotation)) return;
+  loadUiFonts();
+  reloadArtwork();
+  g_footHits.clear();
+  g_touch={};
+  g_redrawUntil=SDL_GetTicks()+220;
+}
+
 static bool beginUiFrame() {
   if (g_exitRequested) return false;
   if (!appletMainLoop()) {
     g_exitRequested = true;
     return false;
   }
+  handleOutputSizeChange();
   if(g_pad&&!SDL_GameControllerGetAttached(g_pad)) closeController();
   pumpCoverDecodeResults();
   ui::BeginFrame();
@@ -1769,29 +1505,31 @@ static bool pollUiEvent(SDL_Event &event) {
   return false;
 }
 
-// Animated themes are paced to the display while static screens sleep until an
-// SDL input/worker/hotplug event arrives.  The short lifecycle timeout is only
-// used to notice HOME/app shutdown requests; it is not a redraw timer.
-static void waitForNextFrame(bool forceAnimation=false) {
-  if(g_exitRequested || SDL_HasEvents(SDL_FIRSTEVENT,SDL_LASTEVENT)) return;
+// Until the next frame is due. When nothing moves: until something happens, or for redrawAfter ms if that isn't 0.
+static void waitForNextFrame(bool forceAnimation=false,int redrawAfter=0) {
+  if(g_exitRequested){
+    svcSleepThread(10'000'000);   // (what still runs only waits for its worker)
+    return;
+  }
+  if(SDL_HasEvents(SDL_FIRSTEVENT,SDL_LASTEVENT)) return;
+  static Uint32 lastFrame=0;
   for(;;){
     const Uint32 now=SDL_GetTicks();
-    const bool recentInput=now-g_lastUiActivity<240;
-    const bool animate=forceAnimation || !SDL_TICKS_PASSED(now,g_redrawUntil) || ui::Moving() || (g_uiAnimations&&hasAnimatedBackground()) ||
-                       recentInput || g_navHeld!=0 || g_touch.active;
-    if(animate&&g_presentVsync)return;
+    const bool moving=forceAnimation||!SDL_TICKS_PASSED(now,g_redrawUntil)||ui::Moving()||now-g_lastUiActivity<240||
+                      g_navHeld!=0||g_touch.active;
+    const bool background=g_uiAnimations&&hasAnimatedBackground();
+    if(moving&&g_presentVsync) break;
     const bool toastVisible=!g_toastMessage.empty()&&!SDL_TICKS_PASSED(now,g_toastUntil);
-    int waitMilliseconds=animate?16:250;
-    if(toastVisible)waitMilliseconds=std::min(waitMilliseconds,
-      std::max(1,(int)(g_toastUntil-now)));
+    // When only the background moves, 30 FPS are enough.
+    int timeout=moving?16:background?std::max(1,33-(int)(now-lastFrame)):redrawAfter?std::min(250,redrawAfter):250;
+    if(toastVisible) timeout=std::clamp((int)(g_toastUntil-now),1,timeout);
     SDL_Event event{};
-    if(SDL_WaitEventTimeout(&event,waitMilliseconds)==1){g_pendingEvents.push_back(event);return;}
-    if(animate)return;
-    if(toastVisible&&SDL_TICKS_PASSED(SDL_GetTicks(),g_toastUntil))return;
-    // The lifecycle poll does not return to the renderer, so a static screen
-    // consumes no frames until an actual SDL/worker/hotplug event arrives.
-    if(!appletMainLoop()){g_exitRequested=true;return;}
+    if(SDL_WaitEventTimeout(&event,timeout)==1){ g_pendingEvents.push_back(event); break; }
+    if(moving||background||redrawAfter) break;
+    if(toastVisible&&SDL_TICKS_PASSED(SDL_GetTicks(),g_toastUntil)) break;
+    if(!appletMainLoop()){ g_exitRequested=true; break; }
   }
+  lastFrame=SDL_GetTicks();
 }
 
 static void navRepeat(bool useStick=true){
@@ -1812,9 +1550,6 @@ static void navRepeat(bool useStick=true){
   SDL_PushEvent(&s);
 }
 
-// ---------------------------------------------------------------------------
-// game scanning
-// ---------------------------------------------------------------------------
 struct Game {
   std::string path;      // full sdmc path of the app dir (ux0/app/<TITLEID>)
   std::string title;     // display title from param.sfo / SteamGridDB search term
@@ -1865,26 +1600,25 @@ static Uint32 g_backgroundSince=0;
 static Uint64 g_coverUseSerial = 0;
 static constexpr size_t COVER_CACHE_LIMIT = 64;
 
-
 static Store g_recent;   // recent.ini: game key -> last-played sequence number
 static const char *RECENT_INI = "sdmc:/switch/vita3k/recent.ini";
 
-static std::string lowerLibraryText(std::string value){
-  std::transform(value.begin(),value.end(),value.begin(),[](unsigned char c){return (char)std::tolower(c);});
+static std::string foldedKey(std::string value){
+  std::transform(value.begin(),value.end(),value.begin(),[](unsigned char c){return (char)tolower(c);});
   return value;
 }
 
 static void rebuildVisibleGames(){
   g_visibleGames.clear();
-  const std::string query=lowerLibraryText(g_searchQuery);
+  const std::string query=foldedKey(g_searchQuery);
   for(Game &game:g_games){
     bool allowed=g_libraryFilter==0 ||
       (g_libraryFilter==1&&g_favoriteGames.find(game.key)!=g_favoriteGames.end());
     if(g_libraryFilter>=2){const size_t index=(size_t)(g_libraryFilter-2);
       allowed=index<g_collections.size()&&
         g_collections[index].members.find(game.key)!=g_collections[index].members.end();}
-    if(allowed&&!query.empty())allowed=lowerLibraryText(game.title).find(query)!=std::string::npos||
-      lowerLibraryText(game.title_id).find(query)!=std::string::npos;
+    if(allowed&&!query.empty())allowed=foldedKey(game.title).find(query)!=std::string::npos||
+      foldedKey(game.title_id).find(query)!=std::string::npos;
     if(g_libraryView==LibraryView::Recent&&game.played<=0)allowed=false;
     if(g_libraryView==LibraryView::Favorites&&!g_favoriteGames.count(game.key))allowed=false;
     if(allowed)g_visibleGames.push_back(&game);
@@ -1957,13 +1691,11 @@ static void saveLibraryOrganization(){
   storeSave(g_global,LAUNCHER_INI);
 }
 
-
-
 static void applySort(){
   std::sort(g_games.begin(),g_games.end(),[](const Game &left,const Game &right){return strcasecmp(left.title.c_str(),right.title.c_str())<0;});
   rebuildVisibleGames();
 }
-// stamp a game as just-played (monotonic sequence; no wall clock on Switch).
+// The game played last has the highest number.
 static void recordPlayed(const std::string &key){
   long long seq = atoll(storeGet(g_global,"Wrapper/PlaySeq","0")) + 1;
   char b[24]; snprintf(b,sizeof(b),"%lld",seq);
@@ -2159,6 +1891,9 @@ static void manageCollections(){
           saveLibraryOrganization();
         } else if(input.value==BTN_Y&&confirmBox("Delete collection?",{collection.name,"",uiText("Games and files are not deleted.")},"Delete")){
           g_collections.erase(g_collections.begin()+sel-1);
+          if(g_libraryFilter==sel+1) g_libraryFilter=0;
+          else if(g_libraryFilter>sel+1) g_libraryFilter--;
+          rebuildVisibleGames();
           sel=std::min(sel,(int)g_collections.size());
           saveLibraryOrganization();
         }
@@ -2232,7 +1967,7 @@ static void editGameCollections(Game &game){
   }
 }
 
-// param.sfo: extract a string value (TITLE / STITLE) via the binary SFO layout.
+// A text of a param.sfo file
 static std::string sfoString(const std::string &path, const char *want) {
   if(!want||!*want)return {};
   FILE *f = fopen(path.c_str(), "rb");
@@ -2281,9 +2016,7 @@ static std::string sfoString(const std::string &path, const char *want) {
   }
   return result;
 }
-// Scanning never touches SDL objects or the mutable stores off the main thread.
-// Results are published progressively and wake the event-driven UI.
-static constexpr Uint32 LIBRARY_READY_EVENT = SDL_USEREVENT + 1;
+// A worker thread finds the games, which are shown as they come.
 struct LibraryScanState {
   std::atomic<bool> cancel{false};
   std::atomic<bool> complete{true};
@@ -2291,7 +2024,6 @@ struct LibraryScanState {
   std::deque<Game> ready;
   std::thread worker;
   bool cacheDirty=false;
-  bool firstBatch=true;
   bool finalized=true;
   size_t unsortedPublished=0;
 };
@@ -2302,106 +2034,119 @@ static std::string metadataCacheKey(const std::string &tid,const char *field){
 }
 
 static void stopGameScan(){
-  g_libraryScan.cancel.store(true,std::memory_order_release);
+  g_libraryScan.cancel=true;
   if(g_libraryScan.worker.joinable())g_libraryScan.worker.join();
   std::lock_guard<std::mutex> lock(g_libraryScan.mutex);
-  g_libraryScan.ready.clear();g_libraryScan.complete.store(true,std::memory_order_release);
+  g_libraryScan.ready.clear();g_libraryScan.complete=true;
+}
+
+// 1 American, 2 European, 3 Japanese, as the flags. 0: Asian, or not from a card or the store.
+static int regionOf(const std::string &titleId){
+  if(titleId.size()<4||titleId.compare(0,3,"PCS")) return 0;
+  switch(titleId[3]){
+    case 'A': case 'E': return 1;
+    case 'B': case 'F': return 2;
+    case 'C': case 'G': return 3;
+  }
+  return 0;
+}
+
+// The names of a folder's files that are larger than least bytes, in lower case.
+static std::unordered_set<std::string> listFileNames(const char *folder,uint64_t least){
+  std::vector<FolderEntry> entries;
+  ListFolder(folder,entries);
+  std::unordered_set<std::string> names;
+  for(const FolderEntry &entry:entries) if(entry.file&&entry.size>least) names.insert(foldedKey(entry.name));
+  return names;
+}
+
+static void scanGames(const Store &metadata,const Store &titles,const Store &recent){
+  const auto profiles=listFileNames(GAMECFG_DIR,STORE_HEADER.size()),covers=listFileNames(COVERS_DIR,0);
+  std::vector<FolderEntry> entries;
+  ListFolder(APP_DIR,entries,&g_libraryScan.cancel);
+  for(const FolderEntry &entry:entries){
+    if(g_libraryScan.cancel) break;
+    if(!entry.folder||entry.name[0]=='.') continue;
+    Game game;
+    game.key=game.title_id=entry.name;
+    game.path=std::string(APP_DIR)+"/"+game.title_id;
+    const std::string sfo=game.path+"/sce_sys/param.sfo";
+    struct stat info{};
+    if(stat(sfo.c_str(),&info)!=0||!S_ISREG(info.st_mode)) continue;
+    game.iconPath=game.path+"/sce_sys/icon0.png";
+    game.region=regionOf(game.title_id);
+    game.metadataSize=(long long)info.st_size;
+    game.metadataModified=(long long)info.st_mtime;
+    if(atoll(storeGet(metadata,metadataCacheKey(game.title_id,"Size").c_str(),"-1"))==game.metadataSize&&
+       atoll(storeGet(metadata,metadataCacheKey(game.title_id,"Modified").c_str(),"-1"))==game.metadataModified)
+      game.metadataTitle=storeGet(metadata,metadataCacheKey(game.title_id,"Title").c_str(),"");
+    if(game.metadataTitle.empty()){
+      game.metadataTitle=sfoString(sfo,"TITLE");
+      if(game.metadataTitle.empty()) game.metadataTitle=sfoString(sfo,"STITLE");
+      std::replace(game.metadataTitle.begin(),game.metadataTitle.end(),'\n',' ');
+      game.metadataChanged=true;
+    }
+    game.title=storeGet(titles,game.key.c_str(),game.metadataTitle.empty()?game.title_id.c_str():game.metadataTitle.c_str());
+    game.played=atoll(storeGet(recent,game.key.c_str(),"0"));
+    game.hasCfg=profiles.count(foldedKey(game.key+".ini"))!=0;
+    game.hasCover=covers.count(foldedKey(game.key+".png"))!=0;
+    std::lock_guard<std::mutex> lock(g_libraryScan.mutex);
+    g_libraryScan.ready.push_back(std::move(game));
+    if(g_libraryScan.ready.size()==1||g_libraryScan.ready.size()%8==0) wakeUi();
+  }
+  g_libraryScan.complete=true;
+  wakeUi();
 }
 
 static void startGameScan(){
   stopGameScan();
   cancelQueuedCoverDecodes();
-  for(Game &game:g_games)releaseGameArtwork(game);
+  for(Game &game:g_games) releaseGameArtwork(game);
   g_games.clear();g_visibleGames.clear();g_coverUseSerial=0;
-  g_libraryScan.cancel.store(false,std::memory_order_release);
-  g_libraryScan.complete.store(false,std::memory_order_release);
-  g_libraryScan.cacheDirty=false;g_libraryScan.firstBatch=true;g_libraryScan.finalized=false;g_libraryScan.unsortedPublished=0;
-  Store globalSnapshot=g_global,titlesSnapshot=g_titles,recentSnapshot=g_recent;
-  g_libraryScan.worker=std::thread([globalSnapshot,titlesSnapshot,recentSnapshot]() mutable {
-    DIR *directory=opendir(APP_DIR);
-    if(directory){
-      struct dirent *entry=nullptr;
-      while(!g_libraryScan.cancel.load(std::memory_order_acquire)&&(entry=readdir(directory))){
-        if(entry->d_name[0]=='.')continue;
-        Game game;game.title_id=entry->d_name;game.key=game.title_id;
-        game.path=std::string(APP_DIR)+"/"+game.title_id;
-        const std::string sfo=game.path+"/sce_sys/param.sfo";
-        struct stat sfoStat{};if(stat(sfo.c_str(),&sfoStat)!=0||!S_ISREG(sfoStat.st_mode))continue;
-        game.iconPath=game.path+"/sce_sys/icon0.png";
-        game.metadataSize=(long long)sfoStat.st_size;game.metadataModified=(long long)sfoStat.st_mtime;
-        const std::string sizeKey=metadataCacheKey(game.title_id,"Size");
-        const std::string timeKey=metadataCacheKey(game.title_id,"Modified");
-        const std::string titleKey=metadataCacheKey(game.title_id,"Title");
-        const bool cacheValid=atoll(storeGet(globalSnapshot,sizeKey.c_str(),"-1"))==game.metadataSize&&
-          atoll(storeGet(globalSnapshot,timeKey.c_str(),"-1"))==game.metadataModified;
-        if(cacheValid)game.metadataTitle=storeGet(globalSnapshot,titleKey.c_str(),"");
-        if(game.metadataTitle.empty()){
-          game.metadataTitle=sfoString(sfo,"TITLE");
-          if(game.metadataTitle.empty())game.metadataTitle=sfoString(sfo,"STITLE");
-          game.metadataChanged=true;
-        }
-        game.title=game.metadataTitle.empty()?game.title_id:game.metadataTitle;
-        const char *custom=storeGet(titlesSnapshot,game.key.c_str(),"");
-        if(*custom)game.title=custom;
-        std::replace(game.title.begin(),game.title.end(),'\n',' ');
-        game.played=atoll(storeGet(recentSnapshot,game.key.c_str(),"0"));
-        struct stat pathStat{};
-        game.hasCfg=stat((std::string(GAMECFG_DIR)+"/"+game.key+".ini").c_str(),&pathStat)==0;
-        game.hasCover=regularFileExists(std::string(COVERS_DIR)+"/"+game.key+".png");
-        {
-          std::lock_guard<std::mutex> lock(g_libraryScan.mutex);
-          g_libraryScan.ready.push_back(std::move(game));
-        }
-        SDL_Event wake{};wake.type=LIBRARY_READY_EVENT;SDL_PushEvent(&wake);
-      }
-      closedir(directory);
-    }
-    g_libraryScan.complete.store(true,std::memory_order_release);
-    SDL_Event wake{};wake.type=LIBRARY_READY_EVENT;SDL_PushEvent(&wake);
-  });
+  g_libraryScan.cancel=g_libraryScan.complete=false;
+  g_libraryScan.cacheDirty=g_libraryScan.finalized=false;
+  g_libraryScan.unsortedPublished=0;
+  g_libraryScan.worker=std::thread([metadata=g_global,titles=g_titles,recent=g_recent]{ scanGames(metadata,titles,recent); });
 }
 
-static bool pumpGameScan(){
-  if(g_libraryScan.finalized)return true;
-  std::deque<Game> batch;
-  const size_t limit=2;
-  {
-    std::lock_guard<std::mutex> lock(g_libraryScan.mutex);
-    while(!g_libraryScan.ready.empty()&&batch.size()<limit){batch.push_back(std::move(g_libraryScan.ready.front()));g_libraryScan.ready.pop_front();}
-  }
-  if(!batch.empty()){
-    const size_t published=batch.size();
-    g_libraryScan.firstBatch=false;
-    while(!batch.empty()){
-      Game game=std::move(batch.front());batch.pop_front();
-      if(game.metadataChanged){
-        const std::string sizeKey=metadataCacheKey(game.title_id,"Size"),timeKey=metadataCacheKey(game.title_id,"Modified"),titleKey=metadataCacheKey(game.title_id,"Title");
-        storeSet(g_global,sizeKey.c_str(),std::to_string(game.metadataSize).c_str());
-        storeSet(g_global,timeKey.c_str(),std::to_string(game.metadataModified).c_str());
-        storeSet(g_global,titleKey.c_str(),game.metadataTitle.c_str());g_libraryScan.cacheDirty=true;
-      }
-      g_games.push_back(std::move(game));
+static void pumpGameScan(){
+  const bool complete=g_libraryScan.complete;   // (before the queue is looked at)
+  // At most 4 ms per frame, so that input and drawing stay smooth.
+  const Uint32 start=SDL_GetTicks();
+  size_t published=0;
+  bool drained=false;
+  while(SDL_GetTicks()-start<4){
+    Game game;
+    {
+      std::lock_guard<std::mutex> lock(g_libraryScan.mutex);
+      drained=g_libraryScan.ready.empty();
+      if(drained) break;
+      game=std::move(g_libraryScan.ready.front());
+      g_libraryScan.ready.pop_front();
     }
-    g_libraryScan.unsortedPublished+=published;
-    if(g_games.size()<=24||g_libraryScan.unsortedPublished>=16){
-      applySort();g_libraryScan.unsortedPublished=0;
-    }else rebuildVisibleGames();
+    if(game.metadataChanged){
+      storeSet(g_global,metadataCacheKey(game.title_id,"Size").c_str(),std::to_string(game.metadataSize).c_str());
+      storeSet(g_global,metadataCacheKey(game.title_id,"Modified").c_str(),std::to_string(game.metadataModified).c_str());
+      storeSet(g_global,metadataCacheKey(game.title_id,"Title").c_str(),game.metadataTitle.c_str());
+      g_libraryScan.cacheDirty=true;
+    }
+    g_games.push_back(std::move(game));
+    published++;
   }
-  bool empty=false;{std::lock_guard<std::mutex> lock(g_libraryScan.mutex);empty=g_libraryScan.ready.empty();}
-  if(g_libraryScan.complete.load(std::memory_order_acquire)&&empty){
-    if(g_libraryScan.worker.joinable())g_libraryScan.worker.join();
-    if(g_libraryScan.cacheDirty){storeSave(g_global,LAUNCHER_INI);g_libraryScan.cacheDirty=false;}
+  g_libraryScan.unsortedPublished+=published;
+  if(complete&&drained){
+    if(g_libraryScan.worker.joinable()) g_libraryScan.worker.join();
+    if(g_libraryScan.cacheDirty) storeSave(g_global,LAUNCHER_INI);
     applySort();
     g_libraryScan.finalized=true;
-    return true;
-  }
-  return false;
+  }else if(published&&(g_games.size()<=24||g_libraryScan.unsortedPublished>=16)){
+    applySort();
+    g_libraryScan.unsortedPublished=0;
+  }else if(published) rebuildVisibleGames();
 }
 
 static std::string coverPath(const Game &g) { return std::string(COVERS_DIR) + "/" + g.key + ".png"; }
 
-// Explicit artwork previews still use this renderer-side helper. Grid covers
-// are decoded by the worker below and uploaded with a strict per-frame budget.
 static std::string backgroundPath(const Game &game){
   return std::string(COVERS_DIR)+"/"+game.key+".background.png";
 }
@@ -2414,37 +2159,22 @@ static constexpr int COVER_UPLOAD_BUDGET = 2;
 static constexpr size_t COVER_JOB_LIMIT = 96;
 static constexpr size_t COVER_READY_LIMIT = 4;
 
-static SDL_Rect fitArtworkRect(int width,int height,const SDL_Rect &bounds){
-  if(width<1||height<1||bounds.w<1||bounds.h<1) return {bounds.x,bounds.y,0,0};
-  int w=bounds.w,h=std::max(1,(int)((long long)height*w/width));
-  if(h>bounds.h){ h=bounds.h;w=std::max(1,(int)((long long)width*h/height)); }
-  return {bounds.x+(bounds.w-w)/2,bounds.y+(bounds.h-h)/2,w,h};
-}
-
-static SDL_Texture *loadScaledTexture(const std::string &path,int width,int height,bool preserveAspect) {
-  if(width<1||height<1) return nullptr;
-  const float scale=g_uiScale>0.0f?g_uiScale:1.0f;
-  int pixelWidth=std::max(1,(int)std::lround(width*scale));
-  int pixelHeight=std::max(1,(int)std::lround(height*scale));
-  SDL_Surface *source=IMG_Load(path.c_str());
-  if(!source) return nullptr;
-  if(preserveAspect){
-    const SDL_Rect fitted=fitArtworkRect(source->w,source->h,{0,0,pixelWidth,pixelHeight});
-    pixelWidth=fitted.w;pixelHeight=fitted.h;
-  }
-  SDL_Surface *scaled=SDL_CreateRGBSurfaceWithFormat(0,pixelWidth,pixelHeight,32,SDL_PIXELFORMAT_RGBA32);
-  if(!scaled){ SDL_FreeSurface(source); return nullptr; }
-  SDL_BlendMode blend=SDL_BLENDMODE_NONE;
-  SDL_GetSurfaceBlendMode(source,&blend);
-  SDL_SetSurfaceBlendMode(source,SDL_BLENDMODE_NONE);
-  bool ok=SDL_BlitScaled(source,nullptr,scaled,nullptr)==0;
-  SDL_SetSurfaceBlendMode(source,blend);
-  SDL_FreeSurface(source);
-  if(!ok){ SDL_FreeSurface(scaled); return nullptr; }
-  SDL_Texture *texture=SDL_CreateTextureFromSurface(g_ren,scaled);
-  SDL_FreeSurface(scaled);
+// A texture of a surface, which is freed.
+static SDL_Texture *takeTexture(SDL_Surface *surface) {
+  SDL_Texture *texture=surface?SDL_CreateTextureFromSurface(g_ren,surface):nullptr;
+  SDL_FreeSurface(surface);
   if(texture) SDL_SetTextureBlendMode(texture,SDL_BLENDMODE_BLEND);
   return texture;
+}
+
+// A picture to be shown within a box of layout units, at the output's resolution.
+static SDL_Texture *loadFittedTexture(const std::string &path,int width,int height) {
+  SDL_Surface *source=ui::LoadPicture(path);
+  if(!source) return nullptr;
+  const SDL_Rect size=ui::Fitted(source->w,source->h,{0,0,(int)std::lround(width*g_uiScale),(int)std::lround(height*g_uiScale)});
+  SDL_Surface *scaled=ui::Scaled(source,size.w,size.h);
+  SDL_FreeSurface(source);
+  return takeTexture(scaled);
 }
 static Game *findGameByKey(const std::string &key){
   const auto found=std::find_if(g_games.begin(),g_games.end(),[&](const Game &game){return game.key==key;});
@@ -2455,6 +2185,7 @@ struct CoverDecodeJob {
   std::string key;
   bool background=false;
   std::vector<std::string> paths;
+  int width=0,height=0;   // at most
   Uint64 request=0;
   Uint64 epoch=0;
 };
@@ -2462,9 +2193,7 @@ struct CoverDecodeResult {
   std::string key;
   bool background=false;
   Uint64 request=0;
-  Uint64 epoch=0;
-  int width=0,height=0;
-  std::vector<Uint8> pixels;
+  std::unique_ptr<SDL_Surface,decltype(&SDL_FreeSurface)> picture{nullptr,SDL_FreeSurface};
 };
 static std::mutex g_coverDecodeMutex;
 static std::condition_variable g_coverDecodeCondition;
@@ -2481,34 +2210,18 @@ static std::vector<std::string> coverCandidatePaths(const Game &game){
 }
 
 static CoverDecodeResult decodeCover(const CoverDecodeJob &job) {
-  CoverDecodeResult result;result.key=job.key;result.background=job.background;result.request=job.request;result.epoch=job.epoch;
-  SDL_Surface *source=nullptr;
-  for(const std::string &path:job.paths){source=IMG_Load(path.c_str());if(source)break;}
-  if(!source||source->w<1||source->h<1||source->w>8192||source->h>8192||
-     (Uint64)source->w*(Uint64)source->h>16ull*1024*1024){
-    if(source)SDL_FreeSurface(source);
-    return result;
+  CoverDecodeResult result;result.key=job.key;result.background=job.background;result.request=job.request;
+  for(const std::string &path:job.paths){
+    SDL_Surface *source=ui::LoadPicture(path);
+    if(!source) continue;
+    if(source->w<=8192&&source->h<=8192&&source->w*source->h<=16*1024*1024){
+      SDL_Rect size{0,0,source->w,source->h};
+      if(size.w>job.width||size.h>job.height) size=ui::Fitted(size.w,size.h,{0,0,job.width,job.height});
+      result.picture.reset(ui::Scaled(source,size.w,size.h));
+    }
+    SDL_FreeSurface(source);
+    if(result.picture) break;
   }
-  const int maxWidth=job.background?1280:360,maxHeight=job.background?720:540;
-  int width=source->w,height=source->h;
-  if(width>maxWidth){height=(int)((long long)height*maxWidth/width);width=maxWidth;}
-  if(height>maxHeight){width=(int)((long long)width*maxHeight/height);height=maxHeight;}
-  width=std::max(1,width);height=std::max(1,height);
-  SDL_Surface *rgba=SDL_CreateRGBSurfaceWithFormat(0,width,height,32,SDL_PIXELFORMAT_RGBA32);
-  if(!rgba){SDL_FreeSurface(source);return result;}
-  SDL_BlendMode blend=SDL_BLENDMODE_NONE;SDL_GetSurfaceBlendMode(source,&blend);
-  SDL_SetSurfaceBlendMode(source,SDL_BLENDMODE_NONE);
-  const bool converted=SDL_BlitScaled(source,nullptr,rgba,nullptr)==0;
-  SDL_SetSurfaceBlendMode(source,blend);SDL_FreeSurface(source);
-  if(!converted){SDL_FreeSurface(rgba);return result;}
-  const bool mustLock=SDL_MUSTLOCK(rgba);
-  if(mustLock&&SDL_LockSurface(rgba)!=0){SDL_FreeSurface(rgba);return result;}
-  result.pixels.resize((size_t)width*(size_t)height*4);
-  for(int row=0;row<height;row++)memcpy(
-      result.pixels.data()+(size_t)row*(size_t)width*4,
-      (const Uint8*)rgba->pixels+(size_t)row*(size_t)rgba->pitch,(size_t)width*4);
-  if(mustLock)SDL_UnlockSurface(rgba);
-  SDL_FreeSurface(rgba);result.width=width;result.height=height;
   return result;
 }
 
@@ -2529,7 +2242,7 @@ static void coverDecodeThread(){
         g_coverDecodeReady.emplace_back(std::move(result));publish=true;
       }
     }
-    if(publish){SDL_Event event{};event.type=SDL_USEREVENT;event.user.code=0x434f5652;SDL_PushEvent(&event);}
+    if(publish) wakeUi();
   }
 }
 
@@ -2581,6 +2294,9 @@ static void queueCoverDecode(Game &game,bool priority,bool background=false) {
   --g_cover_budget;
   CoverDecodeJob job;job.key=game.key;job.background=background;
   job.paths=background?std::vector<std::string>{backgroundPath(game)}:coverCandidatePaths(game);
+  // As sharp as the output needs: backgrounds up to 1080p.
+  const float detail=background?std::clamp(g_uiScale,1.f,1.5f):1.f;
+  job.width=(int)((background?1280:360)*detail);job.height=(int)((background?720:540)*detail);
   job.request=++g_coverRequestSerial;request=job.request;queued=true;
   CoverDecodeJob dropped;bool didDrop=false;
   {
@@ -2643,18 +2359,6 @@ static void installBackground(Game &game,SDL_Texture *texture){
   game.background=texture;game.backgroundUse=++g_coverUseSerial;
 }
 
-static SDL_Texture *uploadCoverTexture(const CoverDecodeResult &result){
-  if(result.width<1||result.height<1||result.pixels.empty()||!g_ren)return nullptr;
-  SDL_Texture *texture=SDL_CreateTexture(g_ren,SDL_PIXELFORMAT_RGBA32,
-      SDL_TEXTUREACCESS_STATIC,result.width,result.height);
-  if(texture&&SDL_UpdateTexture(texture,nullptr,result.pixels.data(),result.width*4)!=0){
-    SDL_DestroyTexture(texture);texture=nullptr;
-  }
-
-  if(texture)SDL_SetTextureBlendMode(texture,SDL_BLENDMODE_BLEND);
-  return texture;
-}
-
 static void pumpCoverDecodeResults() {
   int uploads=0,processed=0;
   while(processed<12){
@@ -2662,22 +2366,32 @@ static void pumpCoverDecodeResults() {
     {
       std::lock_guard<std::mutex> lock(g_coverDecodeMutex);
       if(g_coverDecodeReady.empty())break;
-      if(!g_coverDecodeReady.front().pixels.empty()&&uploads>=COVER_UPLOAD_BUDGET)break;
+      if(g_coverDecodeReady.front().picture&&uploads>=COVER_UPLOAD_BUDGET)break;
       result=std::move(g_coverDecodeReady.front());g_coverDecodeReady.pop_front();
     }
     g_coverDecodeCondition.notify_one();++processed;
     Game *game=findGameByKey(result.key);
-    if(!game||result.epoch!=g_coverDecodeEpoch||
+    if(!game||
        (result.background?game->backgroundRequest:game->coverRequest)!=result.request)continue;
     (result.background?game->backgroundQueued:game->coverQueued)=false;
     (result.background?game->triedBackground:game->triedCover)=true;
-    if(!result.pixels.empty()){
-      SDL_Texture *texture=uploadCoverTexture(result);++uploads;
+    if(result.picture){
+      SDL_Texture *texture=SDL_CreateTextureFromSurface(g_ren,result.picture.get());++uploads;
       if(texture){
+        SDL_SetTextureBlendMode(texture,SDL_BLENDMODE_BLEND);
         if(result.background) installBackground(*game,texture);
         else installCover(*game,texture);
       }
     }
+  }
+}
+
+// For another output size.
+static void reloadArtwork(){
+  cancelQueuedCoverDecodes();
+  for(Game &game:g_games){
+    releaseGameArtwork(game);
+    game.triedCover=game.triedBackground=false;
   }
 }
 
@@ -2697,7 +2411,6 @@ static void reloadBackground(Game &game){
   game.background=nullptr;game.backgroundUse=0;game.triedBackground=false;
   game.backgroundQueued=false;game.backgroundRequest=0;
 }
-
 
 static void drawBackgroundArtwork(const std::string &key,Uint8 alpha){
   Game *game=findGameByKey(key);
@@ -2740,35 +2453,46 @@ static void drawClassicBackground(){
   drawGradient({0,SH/2,SW,SH-SH/2},{0,0,0,0},{0,0,0,220});
 }
 
-
-
-// Switch software keyboard (libnx swkbd, an overlay applet). true + fills out on OK.
+// The console's keyboard. False when it was cancelled.
 static bool promptTextAdvanced(const char *header, const char *initial, char *out,
-                               size_t outSize, bool password, bool allowEmpty) {
+                               size_t outSize, bool password, bool allowEmpty, const char *subText, const char *guideText) {
   SwkbdConfig kbd;
   out[0] = 0;
   if (R_FAILED(swkbdCreate(&kbd, 0))) return false;
   if(password) swkbdConfigMakePresetPassword(&kbd);
   else swkbdConfigMakePresetDefault(&kbd);
   if (header) swkbdConfigSetHeaderText(&kbd, tr(header));
+  if (subText) swkbdConfigSetSubText(&kbd, tr(subText));
+  if (guideText) swkbdConfigSetGuideText(&kbd, tr(guideText));
   if (initial && *initial) swkbdConfigSetInitialText(&kbd, initial);
   swkbdConfigSetStringLenMax(&kbd, (u32)(outSize - 1));
-  Result rc = swkbdShow(&kbd, out, outSize);
+  // (a character takes up to three bytes, and swkbdShow ends the text behind a buffer it doesn't fit in)
+  std::vector<char> text(outSize * 3);
+  Result rc = swkbdShow(&kbd, text.data(), text.size());
   swkbdClose(&kbd);
+  size_t length = R_SUCCEEDED(rc) ? strlen(text.data()) : 0;
+  if (length >= outSize)
+    for (length = outSize - 1; length && ((unsigned char)text[length] & 0xC0) == 0x80;) length--;
+  memcpy(out, text.data(), length);
+  out[length] = 0;
   return R_SUCCEEDED(rc) && (allowEmpty || out[0]);
 }
 static bool promptText(const char *header, const char *initial, char *out, size_t outSize) {
   return promptTextAdvanced(header,initial,out,outSize,false,false);
 }
 
-
-// ---------------------------------------------------------------------------
-// generic settings screen (list). Returns when the user backs out.
-// binds==true -> A on a bind row triggers press-to-bind capture.
-// ---------------------------------------------------------------------------
 static bool isCpuBoostOption([[maybe_unused]] const Opt &option) {
 #ifdef __SWITCH2__
-  return option.key && strcmp(option.key,CPU_BOOST_KEY)==0;
+  return option.key&&!strcmp(option.key,CPU_BOOST_KEY);
+#else
+  return false;
+#endif
+}
+
+// The settings of a game don't have this one: it is for all of them.
+static bool isGlobalOption([[maybe_unused]] const Opt &option) {
+#ifdef __SWITCH2__
+  return option.key&&!strcmp(option.key,GAMESHARE_PLAYER_KEY);
 #else
   return false;
 #endif
@@ -2779,15 +2503,12 @@ static int choiceIdx(const Opt &o) {
   for (int i=0;i<o.nch;i++) if (!strcmp(o.ch[i].val, cur)) return i;
   return -1;
 }
-// Inspect the choices before translation so modes such as Off / Auto / On
-// and text summaries keep their full value.
 static bool isSwitchOption(const Opt &option) {
   if(option.type!=OT_CHOICE || option.nch!=2 || choiceIdx(option)<0) return false;
   const std::string_view first = option.ch[0].label;
   const std::string_view second = option.ch[1].label;
   return (first=="Off" && second=="On") || (first=="On" && second=="Off");
 }
-
 
 static bool isVulkanOnlyOption(const Opt &o) {
   if (!o.key) return false;
@@ -2804,7 +2525,7 @@ static bool hasVulkanOptions() {
 static bool isUnavailableVulkanOption(const Opt &o) {
   return isVulkanOnlyOption(o) && !hasVulkanOptions();
 }
-// a gated option is inactive (greyed, non-adjustable) while its parent is off
+// Whether an option has an effect with the others as they are
 static bool optEnabled(const Opt &o) {
   if(o.key && !strcmp(o.key,"switch-touch-bindings") &&
      strcmp(iniGet("switch-touch-mode","rear"),"custom")) return false;
@@ -2816,6 +2537,9 @@ static bool optEnabled(const Opt &o) {
   if(o.key && !strcmp(o.key,"spirv-shader") &&
      strcmp(iniGet("backend-renderer",DEFAULT_BACKEND),"Zink") &&
      strcmp(iniGet("backend-renderer",DEFAULT_BACKEND),"OpenGL")) return false;
+  // Vulkan picks how it presents by itself
+  if(o.key && !strcmp(o.key,"v-sync") &&
+     !strcmp(iniGet("backend-renderer",DEFAULT_BACKEND),"Vulkan")) return false;
   if(o.type!=OT_STATUS && isUnavailableVulkanOption(o)) return false;
   if(o.type!=OT_STATUS && o.key && !strncmp(o.key,"switch-lsfg-",12) &&
      !lsfgDllInstalled()) return false;
@@ -2853,9 +2577,7 @@ static void optValue(const Opt &o, char *out, int n) {
       const auto bindings=touch_mapping::parse_bindings(v,shouldersSwapped());
       const int count=(int)std::count_if(bindings.begin(),bindings.end(),[](const auto &b){return b.button!=touch_mapping::Button::None;});
       snprintf(out,n,"%d / %zu",count,bindings.size());
-    } else if(!strcmp(o.key,"Wrapper/SteamGridDBKey"))
-      snprintf(out,n,"%s",LauncherLocalization::Translate(v&&*v?"Configured":"Not configured").data());
-    else snprintf(out,n,"%s", (v&&*v)?v:tr("(none)"));
+    } else snprintf(out,n,"%s",LauncherLocalization::Translate(*v?"Configured":"Not configured").data());   // (the SteamGridDB key)
   }
   else if (o.type==OT_MULTI){
     const int count=(int)splitCsv(iniGet(o.key,o.def?o.def:"")).size();
@@ -2873,9 +2595,7 @@ static void optValue(const Opt &o, char *out, int n) {
   }
 }
 
-// A status row reports a measured fact rather than a stored value, so it paints
-// its own verdict: green when the console is set up as intended, red when it is
-// not. Returns false for rows that follow the normal selection colours.
+// The colour of a measured value: green when it is as it should be, else red. False for the other rows.
 static bool optValueVerdictColor(const Opt &o, SDL_Color *out) {
   if(o.type!=OT_STATUS || !o.key) return false;
 #ifdef __SWITCH2__
@@ -2916,6 +2636,11 @@ static ui::Row optionRow(const Opt &option){
   if(isSwitchOption(option)){
     row.kind=ui::Row::Toggle;
     row.on=!strcmp(option.ch[choiceIdx(option)].label,"On");
+    if(isCpuBoostOption(option)){
+      row.kind=ui::Row::Card;
+      row.value=tr(row.on?"On":"Off");
+      row.detail=tr("Higher CPU clock, lower GPU clock");
+    }
     return row;
   }
   char value[256]; optValue(option,value,sizeof(value));
@@ -2946,6 +2671,11 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"modules-mode","Compatibility","Controls whether Vita system modules are loaded automatically or from a manual list. Automatic is recommended for most games."},
   {"lle-modules","Compatibility","Chooses which decrypted firmware modules are loaded natively instead of being emulated. It needs Modules mode set to something other than Automatic, and installed firmware. Picking nothing in Manual mode loads no modules at all, which is usually worse than Automatic."},
   {"cpu-opt","Performance","Enables Vita3K CPU optimisations. Disable only when diagnosing a title-specific CPU emulation problem."},
+#ifdef __SWITCH2__
+  {"switch-hardware-video","Performance","Decodes videos with the console's video decoder and leaves the CPU to the game. It works for games that use the Vita's own video player. Turn it off if a video stops or shows wrong pictures."},
+#else
+  {"switch-hardware-video","Performance","Decodes the videos of games with the console's video decoder and leaves the CPU to the game. Turn it off if a video stops or shows wrong pictures."},
+#endif
   {"accurate-thread-scheduling","Compatibility","Runs the game's threads the way a PS Vita schedules them: threads left at the default CPU affinity take turns by priority instead of all running at once. Fixes games that freeze or misbehave from threads running out of order; slower, so leave it off unless a game needs it."},
 #ifdef __SWITCH2__
   {"cpu-cores","Performance","How many of the console's six CPU cores this session may use. Six is correct: the emulator keeps vblank, audio and rendering on the last core, so the other five stay free for the emulated Vita and its shader compilers."},
@@ -2955,6 +2685,7 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"file-loading-delay","Compatibility","Adds a delay to file reads for games that depend on storage timing. 0 ms disables it."},
   {"switch-lsfg-enabled","Frame generation","Prepares LSFG frame generation (2x-4x Fixed or Adaptive) for this game. Open the in-game quick menu with L + R + Plus to turn it on or off or adjust mode and post-processing live. It does not increase emulation speed."},
   {"lsfg-dll","Frame generation","Shows whether Lossless.dll (from your own copy of Lossless Scaling) is installed in sdmc:/config/lsfg/Lossless.dll (or sdmc:/switch/vita3k/lsfg/Lossless.dll). MAKO Scaler and MAKO SMAA do not require Lossless.dll."},
+  {"switch-lsfg-model","Frame generation model","Chooses which of Lossless Scaling's models makes the extra frames. LSFG 4 needs the Lossless.dll of Lossless Scaling 3.3 or later; with an older one, LSFG 3.1 runs."},
   {"switch-lsfg-mode","Frame generation","Adaptive adjusts the number of generated frames dynamically (up to 4x) to hit the target refresh rate and handles 25/30/50/60 FPS cadences automatically. Fixed inserts a constant multiplier (2x, 3x, or 4x) per game frame."},
   {"switch-lsfg-multiplier","Frame generation","Sets the constant frame multiplication factor (2x, 3x, or 4x) when Mode is set to Fixed."},
   {"switch-lsfg-target-fps","Frame generation","Sets the target output frame rate when Mode is set to Adaptive. Auto matches the active display refresh rate."},
@@ -2970,7 +2701,9 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"backend-renderer","Display backend","Chooses the Switch renderer. " DEKO3D_NAME " uses the console's native graphics library and is often the fastest. Vulkan (NVK) can help with games that have graphics issues. Both support LSFG and FSR. OpenGL uses native NVC0, while Zink runs OpenGL on NVK as an additional compatibility path."},
   {"switch-gl-thread","Graphics","Runs OpenGL commands on a Mesa worker thread. Applies on next game launch."},
   {"resolution-multiplier","Graphics","Scales the Vita render resolution. Higher values sharpen the image but increase GPU and memory cost."},
+#ifdef __SWITCH2__
   {"memory-mapping","Compatibility","Selects how Vulkan sees Vita GPU memory. External host maps the Vita's own memory straight to the GPU (fastest, default). Double buffer keeps a checked copy instead. Disabled turns mapping off entirely, which some games need."},
+#endif
   {"high-accuracy","Compatibility","Uses more accurate GPU behavior for games that render incorrectly, at a possible performance cost."},
   {"force-full-precision","Compatibility","Uses full precision for Vulkan shader inputs and outputs, and the Vita's limit for very bright values. It may fix rendering errors, such as the black bike in MotoGP 14, at a performance cost."},
   {"screen-filter","Graphics","Chooses the final image scaling filter. Nearest is sharp, Bilinear is inexpensive, and advanced filters cost more GPU time."},
@@ -2979,10 +2712,14 @@ static const SettingHelpEntry SETTING_HELP[] = {
   {"v-sync","Graphics","Synchronizes presentation to the display refresh to avoid visible tearing. On drivers that expose only FIFO presentation this remains enabled by the driver."},
   {"anisotropic-filtering","Graphics","Improves texture clarity at oblique angles. Higher levels use additional GPU bandwidth."},
   {"disable-surface-sync","Performance","Skips expensive surface synchronization. The Switch default favors performance, but a game with missing or stale graphics may need it enabled."},
+#ifdef __SWITCH2__
   {"texture-cache","Performance","Caches decoded and uploaded textures. Disabling is intended only for graphics troubleshooting."},
+#endif
   {"async-pipeline-compilation","Performance","Compiles Vulkan pipelines asynchronously to reduce stalls. Newly encountered effects can appear briefly after compilation."},
   {"show-compile-shaders","Interface","Shows Vita3K's shader compilation indicator while new graphics pipelines are prepared."},
+#ifdef __SWITCH2__
   {"shader-cache","Performance","Reuses compiled shaders between sessions to reduce later stutter. Clearing a broken cache is available from the game menu."},
+#endif
   {"spirv-shader","Graphics","Uses SPIR-V directly on OpenGL and Zink instead of converting shaders to GLSL."},
   {"import-textures","Modding","Loads replacement textures from Vita3K's texture import directory."},
   {"export-textures","Modding","Dumps textures used by the game for replacement or inspection. This increases SD-card I/O."},
@@ -3050,7 +2787,6 @@ static void showHelpCard(const char *section,const char *title,const char *kind,
   std::string metadata=uiText(section&&*section?section:"Settings");
   for(const char *part:{kind,scope}) if(part&&*part&&uiText(part)!=metadata) metadata+="  -  "+uiText(part);
   const std::string heading=uiText(title&&*title?title:"Setting help");
-  // If a locale has no reviewed translation for this exact sentence, the English text is kept.
   const auto lines=ui::Wrap(uiText(description.c_str()),width-inset*2,20);
   const int shown=std::min(g_launcherPortrait?16:12,(int)lines.size());
   const bool hasCurrent=current&&*current;
@@ -3081,15 +2817,12 @@ static void showHelpCard(const char *section,const char *title,const char *kind,
 static void showOptionHelp(const char *section,const Opt &option,const char *scope){
   char value[128];optValue(option,value,sizeof(value));
   const SettingHelpEntry *help=settingHelpFor(option);
-  const char *kind=help?help->kind:(option.type==OT_STATUS?"Required component":"Settings category");
+  const char *kind=help?help->kind:"Settings category";
   const std::string description=help?help->text:
-    (option.type==OT_STATUS
-      ?"Place Lossless.dll in sdmc:/config/lsfg/. The proprietary DLL is never bundled with Vita3K."
-      :"Opens this Vita3K settings category.");
+    "Opens this Vita3K settings category.";
   showHelpCard(section,option.label,kind,description,
                option.type==OT_SUBMENU?nullptr:value,scope);
 }
-
 
 // A list that drops down from a row.
 static int dropdown(const SDL_FRect &row,const char *const *labels,int count,int current,bool localizeChoices) {
@@ -3186,9 +2919,6 @@ static int choicePanel(const char *title,const char *const *labels,int count) {
   }
   return -1;
 }
-// ---------------------------------------------------------------------------
-// LLE module picker
-// ---------------------------------------------------------------------------
 
 static std::vector<std::string> splitCsv(const std::string &value){
   std::vector<std::string> out; std::string current;
@@ -3206,28 +2936,21 @@ static std::string joinCsv(const std::vector<std::string> &values){
   return out;
 }
 
-// Decrypted firmware modules the emulator can load. Vita3K matches the stem of
-// vs0:sys/external/<name>.suprx case-sensitively, so the names are reported
-// exactly as they sit on disk and the .suprx test is lower-case only, mirroring
-// config::get_modules_list.
+// Decrypted firmware modules. The emulator looks for their names in the same case.
 static std::vector<std::string> installedModules(){
+  std::vector<FolderEntry> entries;
+  ListFolder(MODULES_DIR,entries);
   std::vector<std::string> names;
-  DIR *dir=opendir(MODULES_DIR);
-  if(!dir) return names;
-  while(dirent *entry=readdir(dir)){
-    const std::string name=entry->d_name;
-    if(name.size()<=6||name.compare(name.size()-6,6,".suprx")!=0) continue;
-    const std::string stem=name.substr(0,name.size()-6);
-    // A comma or a quote would corrupt the stored list or the emitted YAML.
-    if(stem.empty()||stem.find_first_of(",\"\r\n")!=std::string::npos) continue;
-    names.push_back(stem);
+  for(const FolderEntry &entry:entries){
+    if(entry.name.size()<=6||entry.name.compare(entry.name.size()-6,6,".suprx")!=0) continue;
+    const std::string stem=entry.name.substr(0,entry.name.size()-6);
+    // (a comma or a quote would break the saved list)
+    if(stem.find_first_of(",\"\r\n")==std::string::npos) names.push_back(stem);
   }
-  closedir(dir);
   std::sort(names.begin(),names.end());
   return names;
 }
 
-// Multi-select over those modules. A toggles, Y clears, B applies and closes.
 static void moduleListPicker(const Opt &option){
   const std::vector<std::string> modules=installedModules();
   if(modules.empty()){
@@ -3241,8 +2964,7 @@ static void moduleListPicker(const Opt &option){
   std::vector<char> enabled(modules.size(),0);
   for(size_t i=0;i<modules.size();i++)
     enabled[i]=std::find(chosen.begin(),chosen.end(),modules[i])!=chosen.end()?1:0;
-  // Names saved earlier whose .suprx is no longer installed. They are preserved
-  // across edits so removing a module temporarily does not silently drop it.
+  // Chosen modules that are not installed now stay chosen.
   std::vector<std::string> missing;
   for(const std::string &name:chosen)
     if(std::find(modules.begin(),modules.end(),name)==modules.end()) missing.push_back(name);
@@ -3288,7 +3010,6 @@ static void moduleListPicker(const Opt &option){
   }
 }
 
-// Open the dropdown for an OT_CHOICE option and store the chosen value.
 static void optChoosePopup(const Opt &o,const SDL_FRect &row) {
   if(o.type!=OT_CHOICE || o.nch<=0) return;
   std::vector<const char*> labels;
@@ -3550,36 +3271,47 @@ static void editTouchPoints(const char *ctx){
 }
 
 static int s_setSel[2][SCR_COUNT]{};   // per-screen position, remembered across re-entry
+// Whether LSFG 4 runs: a Lossless.dll that still has half precision is older, and runs LSFG 3.1 instead.
+// LSFG 4 has no lighter shaders, so Performance mode does nothing for it.
+static bool lsfg4Runs() {
+  return !strcmp(iniGet("switch-lsfg-model","3"),"4") && !lsfgDllHasFp16();
+}
+
 static void runSettings(int scr,const char *ctx) {
   const Screen &source=g_screens[scr];
   std::vector<Opt> options;
   std::string shownBackend;
   std::string shownFgMode;
   bool shownLsfgOn=false;
+  bool shownLsfg4=false;
   bool shownMakoScalerOn=false;
   int &sel=s_setSel[g_active==&g_global?0:1][scr];
   auto refreshOptions=[&]{
     const char *backend=iniGet("backend-renderer",DEFAULT_BACKEND);
     const bool lsfgOn=!strcmp(iniGet("switch-lsfg-enabled","false"),"true");
+    const bool lsfg4=lsfg4Runs();
     const bool makoScalerOn=!strcmp(iniGet("switch-mako-scaler","false"),"true");
     const char *fgMode=!strcmp(iniGet("switch-lsfg-mode","adaptive"),"fixed")?"fixed":"adaptive";
     if(!options.empty() && shownBackend==backend && shownFgMode==fgMode
-       && shownLsfgOn==lsfgOn && shownMakoScalerOn==makoScalerOn) return;
+       && shownLsfgOn==lsfgOn && shownLsfg4==lsfg4 && shownMakoScalerOn==makoScalerOn) return;
     const char *selectedKey=sel>=0 && sel<(int)options.size()?options[sel].key:nullptr;
     shownBackend=backend;
     shownFgMode=fgMode;
     shownLsfgOn=lsfgOn;
+    shownLsfg4=lsfg4;
     shownMakoScalerOn=makoScalerOn;
     options.clear();
     for(int i=0;i<source.n;i++){
       const Opt &o=source.opts[i];
-      if(g_active!=&g_global && isCpuBoostOption(o)) continue;
+      if(g_active!=&g_global && isGlobalOption(o)) continue;
       if(o.key && !strcmp(o.key,"switch-gl-thread") &&
          shownBackend!="OpenGL" && shownBackend!="Zink") continue;
-      if(o.key && (!strcmp(o.key,"switch-lsfg-mode") || !strcmp(o.key,"switch-lsfg-multiplier") ||
+      if(o.key && (!strcmp(o.key,"switch-lsfg-model") || !strcmp(o.key,"switch-lsfg-mode") || !strcmp(o.key,"switch-lsfg-multiplier") ||
                    !strcmp(o.key,"switch-lsfg-target-fps") || !strcmp(o.key,"switch-lsfg-flow-scale") ||
                    !strcmp(o.key,"switch-lsfg-performance") || !strcmp(o.key,"switch-lsfg-fp16") ||
                    !strcmp(o.key,"switch-lsfg-120hz")) && !shownLsfgOn) continue;
+      if(o.key && !strcmp(o.key,"switch-lsfg-fp16") && !lsfgDllHasFp16()) continue;
+      if(o.key && !strcmp(o.key,"switch-lsfg-performance") && shownLsfg4) continue;
       if(o.key && !strcmp(o.key,"switch-lsfg-multiplier") && shownFgMode!="fixed") continue;
       if(o.key && !strcmp(o.key,"switch-lsfg-target-fps") && shownFgMode=="fixed") continue;
       if(o.key && !strcmp(o.key,"switch-mako-sharpness") && !shownMakoScalerOn) continue;
@@ -3595,7 +3327,8 @@ static void runSettings(int scr,const char *ctx) {
   ui::List list;
   const auto row=[&](int index){ return optionRow(options[index]); };
   const PageScope page([&]{
-    list.Layout(drawPageFrame(tr(source.title),ctx?ctx:""),(int)options.size(),{},g_rail!=nullptr);
+    list.Layout(drawPageFrame(tr(source.title),ctx?ctx:""),(int)options.size(),{},g_rail!=nullptr,
+                !options.empty()&&isCpuBoostOption(options[0]));
     drawRows(list,sel,row);
   });
   for(;;){
@@ -3611,11 +3344,7 @@ static void runSettings(int scr,const char *ctx) {
       else if(input.kind==RowInput::Choose){
         if(o.type==OT_SUBMENU) runSettings(o.sub,ctx);
         else if(o.type==OT_MULTI) moduleListPicker(o);
-        else if(o.type==OT_TEXT&&!strcmp(o.key,"switch-touch-bindings")) editTouchPoints(ctx);
-        else if(o.type==OT_TEXT){                            // edit via on-screen keyboard
-          char buf[128];
-          if(promptText(o.label, iniGet(o.key,o.def), buf, sizeof(buf))) iniSet(o.key,buf);
-        }
+        else if(o.type==OT_TEXT) editTouchPoints(ctx);
         else optActivate(o,list.RowRect(sel));
         if(railLeaving()) return;
       }
@@ -3632,533 +3361,14 @@ static void runSettings(int scr,const char *ctx) {
     waitForNextFrame();
   }
 }
-// The settings root separates launcher/library tools from Vita3K emulator
-// settings. Content selected in the full file manager is staged here before
-// Vita3K.nro --install is chainloaded.
-static bool g_rescanAfterSettings = false;    // reserved: main() re-scans on return
-static bool g_pendingInstall = false;         // set by the firmware/install flows → main() chainloads Vita3K --install
+// What the settings leave to main()
+static bool g_rescanAfterSettings=false;
+static bool g_pendingInstall=false;
 
-// ---------------------------------------------------------------------------
-// Vita install staging shared by the full file manager's contextual PKG,
-// license, and firmware actions. Remote files are copied into install/ before
-// the emulator starts, so no devoptab or network mount survives the chainload.
-// ---------------------------------------------------------------------------
-enum class ImportKind { PackageLicense, FirmwarePup };
-enum class ImportFileType { Package, License, Firmware, Archive };
-struct ImportSelection { std::string path,name,directory; long long size=0; ImportFileType type=ImportFileType::Package; };
-struct ImportStageFile { std::string source,name; long long size=0; ImportFileType type=ImportFileType::Package; };
-
-static std::string lowerAscii(std::string text){
-  for(char &character:text) character=(char)tolower((unsigned char)character);
-  return text;
-}
-static std::string fileExtensionLower(const std::string &name){
-  const size_t dot=name.find_last_of('.');
-  return dot==std::string::npos?std::string():lowerAscii(name.substr(dot));
-}
-static bool importFileType(const std::string &name,ImportKind kind,ImportFileType *type){
-  const std::string lower=lowerAscii(name),extension=fileExtensionLower(lower);
-  if(kind==ImportKind::FirmwarePup){
-    if(extension!=".pup") return false;
-    if(type)*type=ImportFileType::Firmware;
-    return true;
-  }
-  if(extension==".pkg"){
-    if(type)*type=ImportFileType::Package;
-    return true;
-  }
-  if(lower=="work.bin"||extension==".rif"||extension==".bin"){
-    if(type)*type=ImportFileType::License;
-    return true;
-  }
-  // Game archives are handled by the emulator installer.
-  if(extension==".vpk"||extension==".zip"||extension==".7z"||extension==".vci"){
-    if(type)*type=ImportFileType::Archive;
-    return true;
-  }
-  return false;
-}
-static bool safeImportName(const std::string &name){
-  if(name.empty()||name=="."||name==".."||name.size()>NAME_MAX||
-     name.find('/')!=std::string::npos||name.find('\\')!=std::string::npos) return false;
-  for(unsigned char character:name) if(character<0x20||character==0x7f) return false;
-  return true;
-}
-
-// join a directory and a child name into an absolute sdmc path (root already ends in '/').
-static std::string browseChild(const std::string &dir, const std::string &name){
-  if(!dir.empty() && dir.back()=='/') return dir + name;
-  return dir + "/" + name;
-}
-static std::string browseFmtSize(long long bytes){
-  char b[32]; double mb=(double)bytes/(1024.0*1024.0);
-  if(mb>=1024.0) snprintf(b,sizeof(b),"%.2f GB", mb/1024.0);
-  else           snprintf(b,sizeof(b),"%.0f MB", mb);
-  return b;
-}
-
-static bool runCancellableStorageTask(const char *title,const std::string &detail,
-    const std::function<bool(const std::atomic_bool&,std::string&)> &task,std::string &error){
-  std::atomic_bool cancel{false},complete{false};bool ok=false;std::string workerError;
-  std::thread worker([&]{ok=task(cancel,workerError);complete.store(true,std::memory_order_release);
-    SDL_Event wake{};wake.type=USB_STATUS_EVENT;SDL_PushEvent(&wake);});
-  beginScreenFx();
-  while(!complete.load(std::memory_order_acquire)){
-    if(!beginUiFrame()){cancel.store(true,std::memory_order_release);break;}
-    SDL_Event event;while(pollUiEvent(event)){pumpStick(event);int x=0,y=0;touchFeed(event,&x,&y);
-      if(event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CANCEL)cancel.store(true,std::memory_order_release);}
-    drawStatus(uiText(title),uiText(cancel.load(std::memory_order_acquire)?"Cancelling...":detail.c_str()));
-    if(!cancel.load(std::memory_order_acquire))drawFooterHints({{"B","Cancel"}});
-    drawFadeIn();presentUi();waitForNextFrame();
-  }
-  cancel.store(true,std::memory_order_release);if(worker.joinable())worker.join();
-  error=std::move(workerError);return ok;
-}
-
-static bool mountSmbWithUi(const Vita3KLauncher::Storage::SmbShare &share,
-                           bool reconnect,std::string &error){
-  const std::string detail=uiFormat(reconnect?"Reconnecting to %s":"Connecting to %s",
-    (share.name.empty()?share.server:share.name).c_str());
-  return runCancellableStorageTask(reconnect?"Reconnect SMB share":"Connect SMB share",detail,
-    [&](const std::atomic_bool &cancel,std::string &failure){
-      return reconnect?Vita3KLauncher::Storage::ReconnectSmb(share.id,&failure,&cancel):
-        Vita3KLauncher::Storage::MountSmb(share,&failure,&cancel);},error);
-}
-
-static bool validateImportFile(const std::string &path,ImportFileType type,long long expectedSize,
-                               std::string &error){
-  struct stat fileStat{};
-  if(stat(path.c_str(),&fileStat)!=0||!S_ISREG(fileStat.st_mode)||fileStat.st_size<=0||
-     (expectedSize>0&&fileStat.st_size!=expectedSize)){
-    error="The selected source file is missing or changed while importing.";
-    return false;
-  }
-  FILE *file=fopen(path.c_str(),"rb");
-  if(!file){error="Could not open the selected source file.";return false;}
-  unsigned char header[8]{};
-  const size_t read=fread(header,1,sizeof(header),file);
-  const bool readError=ferror(file)!=0;
-  fclose(file);
-  if(readError){error="Could not read the selected source file.";return false;}
-  if(type==ImportFileType::Package){
-    if(read<4||header[0]!=0x7f||header[1]!='P'||header[2]!='K'||header[3]!='G'){
-      error="The selected file does not contain a valid Vita PKG header.";return false;
-    }
-  } else if(type==ImportFileType::License){
-    if(fileStat.st_size!=512){error="A Vita work.bin/.rif license must be exactly 512 bytes.";return false;}
-  } else if(type==ImportFileType::Archive){
-    const bool zip=read>=4&&header[0]=='P'&&header[1]=='K'&&
-                   (header[2]==0x03||header[2]==0x05||header[2]==0x07);
-    const bool sevenZip=read>=6&&memcmp(header,"7z\xBC\xAF\x27\x1C",6)==0;
-    const std::string extension=fileExtensionLower(path);
-    if(extension!=".vci"&&!(extension==".7z"?sevenZip:zip)){
-      error="The selected file is not a readable Vita archive.";return false;
-    }
-  } else if(read<5||memcmp(header,"SCEUF",5)!=0||fileStat.st_size<(1<<20)||
-            fileStat.st_size>(512LL<<20)){
-    error="The selected file does not contain a valid Vita firmware PUP header.";return false;
-  }
-  return true;
-}
-
-static bool recoverImportDestination(const std::string &destination,std::string &error){
-  const std::string temporary=destination+".import.tmp";
-  const std::string backup=destination+".import.old";
-  bool currentExists=false,temporaryExists=false,backupExists=false;
-  if(!queryRegularFile(destination,currentExists)||!queryRegularFile(temporary,temporaryExists)||
-     !queryRegularFile(backup,backupExists)){
-    error="An import destination is not a regular file.";return false;
-  }
-  bool changed=false;
-  if(temporaryExists){if(remove(temporary.c_str())!=0){error="Could not remove an incomplete import.";return false;}changed=true;}
-  if(!currentExists&&backupExists){
-    if(rename(backup.c_str(),destination.c_str())!=0){error="Could not restore an interrupted import.";return false;}
-    currentExists=true;backupExists=false;changed=true;
-  }
-  if(currentExists&&backupExists){
-    if(remove(backup.c_str())!=0){error="Could not remove an old import backup.";return false;}
-    changed=true;
-  }
-  if(changed&&R_FAILED(fsdevCommitDevice("sdmc"))){error="Could not commit import recovery to the SD card.";return false;}
-  return true;
-}
-
-static bool recoverInterruptedImports(std::string &error){
-  error.clear();
-  DIR *directory=opendir(INSTALL_DIR);
-  if(!directory){
-    if(errno==ENOENT)return true;
-    error="Could not scan the Vita3K install folder for interrupted imports.";
-    return false;
-  }
-  std::vector<std::string> temporary,backups;
-  struct dirent *entry;
-  while((entry=readdir(directory))){
-    const std::string name=entry->d_name;
-    if(!safeImportName(name))continue;
-    if(name.size()>11&&name.compare(name.size()-11,11,".import.tmp")==0)temporary.push_back(browseChild(INSTALL_DIR,name));
-    else if(name.size()>11&&name.compare(name.size()-11,11,".import.old")==0)backups.push_back(browseChild(INSTALL_DIR,name));
-  }
-  closedir(directory);
-  bool changed=false;
-  for(const std::string &path:temporary){
-    if(remove(path.c_str())!=0&&errno!=ENOENT){error="Could not remove an incomplete staged import.";return false;}
-    changed=true;
-  }
-  for(const std::string &backup:backups){
-    const std::string destination=backup.substr(0,backup.size()-11);
-    bool currentExists=false;
-    if(!queryRegularFile(destination,currentExists)){error="An interrupted import destination is invalid.";return false;}
-    if(currentExists){
-      if(remove(backup.c_str())!=0){error="Could not clean up an old import backup.";return false;}
-    } else if(rename(backup.c_str(),destination.c_str())!=0){
-      error="Could not restore a file from an interrupted import.";return false;
-    }
-    changed=true;
-  }
-  if(changed&&R_FAILED(fsdevCommitDevice("sdmc"))){error="Could not commit import recovery to the SD card.";return false;}
-  return true;
-}
-
-struct ImportWorkerProgress {
-  std::atomic_bool cancel{false};
-  std::atomic<std::uint64_t> total{0},done{0};
-  std::mutex mutex;
-  std::string current;
-};
-
-static void setImportWorkerCurrent(ImportWorkerProgress &progress,const std::string &value){
-  std::lock_guard<std::mutex> lock(progress.mutex);progress.current=value;
-}
-
-struct PreparedImport {
-  ImportStageFile file;
-  std::string destination,temporary,backup;
-  bool skip=false,hadCurrent=false,activated=false;
-};
-
-static bool rollbackPreparedImports(std::vector<PreparedImport> &prepared,std::string &error){
-  bool ok=true;
-  for(auto iterator=prepared.rbegin();iterator!=prepared.rend();++iterator){
-    PreparedImport &item=*iterator;
-    bool destinationRemoved=true;
-    if(item.activated&&remove(item.destination.c_str())!=0&&errno!=ENOENT){
-      destinationRemoved=false;ok=false;
-    }
-    if(item.hadCurrent){
-      if(destinationRemoved&&rename(item.backup.c_str(),item.destination.c_str())==0)
-        item.hadCurrent=false;
-      else
-        ok=false;
-    }
-    if(remove(item.temporary.c_str())!=0&&errno!=ENOENT)ok=false;
-  }
-  if(R_FAILED(fsdevCommitDevice("sdmc")))ok=false;
-  if(!ok){
-    if(!error.empty())error+=' ';
-    error+="Rollback was incomplete; preserved .import.old files will be recovered at the next launcher start.";
-  }
-  return ok;
-}
-
-static bool stageImportFilesWorker(const std::vector<ImportStageFile> &files,
-                                   std::vector<std::string> &destinations,std::string &error,
-                                   ImportWorkerProgress &progress){
-  destinations.clear();error.clear();
-  if(files.empty()){error="No files were selected for import.";return false;}
-  if(mkdir(INSTALL_DIR,0777)!=0&&errno!=EEXIST){error="Could not create the Vita3K install folder.";return false;}
-  std::vector<PreparedImport> prepared;
-  prepared.reserve(files.size());
-  std::uint64_t bytesToCopy=0;
-  for(const ImportStageFile &file:files){
-    if(!safeImportName(file.name)||file.size<=0){error="An imported filename or size is invalid.";return false;}
-    const std::string lowerName=lowerAscii(file.name);
-    for(const PreparedImport &existing:prepared)
-      if(lowerAscii(existing.file.name)==lowerName){error="Two selected files use the same install filename.";return false;}
-    if(!validateImportFile(file.source,file.type,file.size,error))return false;
-    PreparedImport item;
-    item.file=file;item.destination=browseChild(INSTALL_DIR,file.name);
-    item.temporary=item.destination+".import.tmp";item.backup=item.destination+".import.old";
-    if(!recoverImportDestination(item.destination,error))return false;
-    item.skip=strcasecmp(item.file.source.c_str(),item.destination.c_str())==0;
-    if(!item.skip)bytesToCopy+=(std::uint64_t)item.file.size;
-    prepared.emplace_back(std::move(item));
-  }
-  struct statvfs space{};
-  if(bytesToCopy&&statvfs(INSTALL_DIR,&space)==0){
-    const unsigned __int128 available=(unsigned __int128)space.f_bavail*space.f_frsize;
-    if(available<(unsigned __int128)bytesToCopy+8*1024*1024){error="There is not enough free SD-card space for this import.";return false;}
-  }
-  progress.total.store(bytesToCopy,std::memory_order_release);
-
-  static std::array<unsigned char,256*1024> buffer{};
-  std::uint64_t copiedTotal=0;
-  for(PreparedImport &item:prepared){
-    if(progress.cancel.load(std::memory_order_acquire)){
-      error="Import cancelled.";rollbackPreparedImports(prepared,error);return false;
-    }
-    setImportWorkerCurrent(progress,item.file.name);
-    if(item.skip){destinations.push_back(item.destination);continue;}
-    remove(item.temporary.c_str());
-    FILE *source=fopen(item.file.source.c_str(),"rb");
-    FILE *destination=source?fopen(item.temporary.c_str(),"wb"):nullptr;
-    struct stat openedSource{};
-    if(!source||!destination||fstat(fileno(source),&openedSource)!=0||
-       !S_ISREG(openedSource.st_mode)||openedSource.st_size!=item.file.size){
-      if(source) fclose(source);
-      if(destination) fclose(destination);
-      remove(item.temporary.c_str());error="Could not open an import source or SD staging file.";
-      rollbackPreparedImports(prepared,error);return false;
-    }
-    std::uint64_t copiedFile=0;
-    bool ok=true,cancelled=false;
-    while(copiedFile<(std::uint64_t)item.file.size){
-      if(progress.cancel.load(std::memory_order_acquire)){cancelled=true;ok=false;break;}
-      const size_t wanted=(size_t)std::min<std::uint64_t>(buffer.size(),(std::uint64_t)item.file.size-copiedFile);
-      const size_t count=fread(buffer.data(),1,wanted,source);
-      if(count==0||fwrite(buffer.data(),1,count,destination)!=count){ok=false;break;}
-      copiedFile+=count;copiedTotal+=count;
-      progress.done.store(copiedTotal,std::memory_order_release);
-    }
-    unsigned char extra=0;
-    if(ok&&copiedFile==(std::uint64_t)item.file.size&&fread(&extra,1,1,source)!=0){
-      ok=false;error="The selected source file changed while it was being imported.";
-    }
-    struct stat finishedSource{};
-    if(ferror(source)||fstat(fileno(source),&finishedSource)!=0||
-       !S_ISREG(finishedSource.st_mode)||finishedSource.st_size!=item.file.size){
-      ok=false;
-      if(error.empty())error="The selected source file changed while it was being imported.";
-    }
-    if(fclose(source)!=0)ok=false;
-    if(fflush(destination)!=0||fsync(fileno(destination))!=0)ok=false;
-    if(fclose(destination)!=0)ok=false;
-    if(!ok||copiedFile!=(std::uint64_t)item.file.size||
-       !validateImportFile(item.temporary,item.file.type,item.file.size,error)){
-      remove(item.temporary.c_str());
-      if(cancelled)error="Import cancelled.";else if(error.empty())error="The imported file could not be copied completely.";
-      rollbackPreparedImports(prepared,error);return false;
-    }
-    destinations.push_back(item.destination);
-  }
-
-  for(PreparedImport &item:prepared){
-    if(item.skip)continue;
-    bool exists=false;
-    if(!queryRegularFile(item.destination,exists)){
-      error="An import destination changed unexpectedly.";
-      rollbackPreparedImports(prepared,error);return false;
-    }
-    if(exists&&rename(item.destination.c_str(),item.backup.c_str())!=0){
-      error="Could not preserve an existing staged file.";
-      rollbackPreparedImports(prepared,error);return false;
-    }
-    item.hadCurrent=exists;
-    if(rename(item.temporary.c_str(),item.destination.c_str())!=0){
-      error="Could not activate an imported file.";
-      rollbackPreparedImports(prepared,error);return false;
-    }
-    item.activated=true;
-  }
-  if(R_FAILED(fsdevCommitDevice("sdmc"))){
-    error="Could not commit imported files to the SD card.";
-    rollbackPreparedImports(prepared,error);return false;
-  }
-  for(PreparedImport &item:prepared){
-    if(!item.skip&&!validateImportFile(item.destination,item.file.type,item.file.size,error)){
-      rollbackPreparedImports(prepared,error);return false;
-    }
-  }
-  bool cleanupOk=true;
-  for(PreparedImport &item:prepared)if(item.hadCurrent&&remove(item.backup.c_str())!=0)cleanupOk=false;
-  if(R_FAILED(fsdevCommitDevice("sdmc")))cleanupOk=false;
-  if(!cleanupOk){error="Files were imported, but an old staging backup could not be removed safely.";return false;}
-  return true;
-}
-
-static bool stageImportFiles(const std::vector<ImportStageFile> &files,
-                             std::vector<std::string> &destinations,std::string &error){
-  ImportWorkerProgress progress;std::atomic_bool complete{false};bool ok=false;
-  appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
-  std::thread worker([&]{ok=stageImportFilesWorker(files,destinations,error,progress);
-    complete.store(true,std::memory_order_release);SDL_Event wake{};wake.type=USB_STATUS_EVENT;SDL_PushEvent(&wake);});
-  while(!complete.load(std::memory_order_acquire)){
-    if(!beginUiFrame()){progress.cancel.store(true,std::memory_order_release);break;}
-    SDL_Event event;while(pollUiEvent(event)){pumpStick(event);
-      if(event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CANCEL)
-        progress.cancel.store(true,std::memory_order_release);}
-    const std::uint64_t total=progress.total.load(std::memory_order_acquire),done=progress.done.load(std::memory_order_acquire);
-    std::string current;{std::lock_guard<std::mutex> lock(progress.mutex);current=progress.current;}
-    const int percent=total?(int)((unsigned __int128)std::min(done,total)*100/total):0;
-    const bool cancelling=progress.cancel.load(std::memory_order_acquire);
-    const std::string status=cancelling?std::string(LauncherLocalization::Translate("Cancelling import..."))
-      :std::string(LauncherLocalization::Translate(current.empty()?"Preparing import...":"Importing"));
-    drawSetupProgress(percent,status.c_str(),cancelling?nullptr:current.c_str(),!cancelling);
-    waitForNextFrame();
-  }
-  if(worker.joinable())
-    worker.join();
-  appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
-  return ok;
-}
-
-static bool findCompanionLicense(const ImportSelection &package,ImportStageFile &license){
-  DIR *directory=opendir(package.directory.c_str());
-  if(!directory)return false;
-  std::vector<ImportStageFile> candidates;
-  const std::string packageStem=lowerAscii(package.name.substr(0,package.name.size()-fileExtensionLower(package.name).size()));
-  struct dirent *entry;
-  while((entry=readdir(directory))){
-    const std::string name=entry->d_name;
-    ImportFileType type;
-    if(!safeImportName(name)||!importFileType(name,ImportKind::PackageLicense,&type)||type!=ImportFileType::License)continue;
-    const std::string path=browseChild(package.directory,name);
-    struct stat fileStat{};
-    if(stat(path.c_str(),&fileStat)!=0||!S_ISREG(fileStat.st_mode)||fileStat.st_size!=512)continue;
-    candidates.push_back({path,name,(long long)fileStat.st_size,type});
-  }
-  closedir(directory);
-  if(candidates.empty())return false;
-  auto priority=[&](const ImportStageFile &candidate){
-    const std::string lower=lowerAscii(candidate.name);
-    if(lower=="work.bin")return 0;
-    const std::string extension=fileExtensionLower(lower);
-    const std::string stem=lower.substr(0,lower.size()-extension.size());
-    return stem==packageStem?1:2;
-  };
-  std::stable_sort(candidates.begin(),candidates.end(),[&](const ImportStageFile &left,const ImportStageFile &right){return priority(left)<priority(right);});
-  if(priority(candidates.front())==2&&candidates.size()!=1)return false;
-  license=candidates.front();
-  return true;
-}
-
-// Stage a Vita PKG or license selected in the file manager, then hand off to the
-// emulator installer. A package automatically
-// offers the best adjacent 512-byte work.bin/.rif companion in the same folder.
-// A retail PKG needs a license. When no work.bin sits next to it, offer to type
-// the zRIF key instead; install_pkg turns that into the license itself. Returns
-// false only when the user backs out of installing altogether.
-static bool offerZrifForPackage(bool &staged){
-  staged=false;
-  static const char *choices[]={"Enter the zRIF license key","Install without a license","Cancel"};
-  const int choice=choicePanel("No license found for this package",choices,3);
-  if(choice<0||choice==2)return false;
-  if(choice==1)return true;
-  std::vector<char> typed(2048);
-  if(!promptTextAdvanced("zRIF license key","",typed.data(),typed.size(),false,false))return false;
-  const std::string key=trim(typed.data());
-  if(key.empty()){
-    modalMessageStatic("No key entered",{"Nothing was entered, so the package was not staged."});
-    return false;
-  }
-  if(!writeAtomicText(INSTALL_ZRIF,key+"\n")){
-    modalMessageStatic("Could not stage the key",{"The zRIF could not be written to the SD card."});
-    return false;
-  }
-  staged=true;
-  return true;
-}
-
-// A package or archive already on the SD card is read where it lies, instead of
-// being copied into install/ only to be extracted a moment later - that copy is
-// the slow first progress bar, and for a multi-gigabyte title it is most of the
-// wait. The installer looks for a package's license in the target's own folder,
-// so a companion work.bin is still found. USB and SMB sources must still be
-// staged: those devices are not mounted in the emulator process.
-static bool stagePackageOrLicense(const ImportSelection &selected){
-  const bool installInPlace=(selected.type==ImportFileType::Archive
-                             ||selected.type==ImportFileType::Package)
-    && selected.path.rfind("sdmc:/",0)==0;
-  std::vector<ImportStageFile> files={{selected.path,selected.name,selected.size,selected.type}};
-  bool zrifStaged=false;
-  if(selected.type==ImportFileType::Package){
-    ImportStageFile companion;
-    const bool hasCompanion=findCompanionLicense(selected,companion);
-    if(hasCompanion&&!installInPlace){
-      if(confirmBox("Companion license found",{companion.name,"",uiText("Import the companion license with the selected package?")}))files.push_back(companion);
-    } else if(!hasCompanion&&!offerZrifForPackage(zrifStaged))return false;
-  } else if(selected.type==ImportFileType::Archive){
-    // A game archive from a download site is usually a .pkg in a zip, which needs
-    // a license just like a bare .pkg. Reading the zip's index is quick even for a
-    // multi-gigabyte file, so ask now rather than after a long unpack.
-    const ArchiveContents contents=fileExtensionLower(selected.path)==".7z"?ArchiveContents{}:archive_inspect(selected.path);
-    if(contents.readable&&contents.package&&!contents.license&&!contents.app_content){
-      ImportStageFile companion;
-      if(!findCompanionLicense(selected,companion)&&!offerZrifForPackage(zrifStaged))return false;
-    }
-  }
-  // A key left over from an earlier attempt must never be applied to this one.
-  if(!zrifStaged&&remove(INSTALL_ZRIF)!=0&&errno!=ENOENT){
-    modalMessageStatic("Import failed",{"A stale zRIF request could not be removed."});return false;
-  }
-  std::vector<std::string> destinations;std::string error;
-  if(installInPlace){
-    if(!validateImportFile(selected.path,selected.type,selected.size,error)){
-      modalMessage("Import failed",{error});return false;
-    }
-  } else if(!stageImportFiles(files,destinations,error)){
-    modalMessage(error=="Import cancelled."?"Import cancelled":"Import failed",{error});return false;
-  }
-  if(selected.type==ImportFileType::Package||selected.type==ImportFileType::Archive){
-    const std::string packagePath=installInPlace?selected.path:browseChild(INSTALL_DIR,selected.name);
-    if(!writeAtomicText(INSTALL_TARGET,packagePath+"\n")){
-      modalMessageStatic("Import staged",{"The files were copied safely, but the one-shot installer request could not be written.",
-        "They remain in sdmc:/switch/vita3k/install/ for a later retry."});return false;
-    }
-  } else {
-    if(remove(INSTALL_TARGET)!=0&&errno!=ENOENT){
-      modalMessageStatic("Import staged",{"The license was copied safely, but a stale installer request could not be removed.",
-        "Restart the launcher before installing."});return false;
-    }
-    (void)fsdevCommitDevice("sdmc");
-  }
-  toastStatic(installInPlace?"Starting Vita3K installer"
-    :selected.type==ImportFileType::Package?"Package staged - starting Vita3K installer"
-    :selected.type==ImportFileType::Archive?"Archive staged - starting Vita3K installer"
-    :"License staged - starting Vita3K installer");
-  g_pendingInstall=true;return true;
-}
-
-static bool stageFirmwarePup(const ImportSelection &selected){
-  static const char *roles[]={"Pre-install firmware","System firmware","System data / font"};
-  const int role=choicePanel("Choose PUP role",roles,3);
-  if(role<0||role>=3)return false;
-  std::vector<ImportStageFile> files={{selected.path,FIRMWARE_PUP_NAMES[role],selected.size,ImportFileType::Firmware}};
-  std::vector<std::string> destinations;std::string error;
-  if(!stageImportFiles(files,destinations,error)){
-    modalMessage(error=="Import cancelled."?"Import cancelled":"Firmware import failed",{error});return false;
-  }
-  if(remove(INSTALL_TARGET)!=0&&errno!=ENOENT){
-    modalMessageStatic("Firmware staged",{"The PUP was copied safely, but a stale installer request could not be removed."});return false;
-  }
-  (void)fsdevCommitDevice("sdmc");
-  std::vector<std::string> missing;
-  if(firmware_local_files_present(&missing)){
-    if(confirmBoxStatic("Firmware files ready",{"All three Vita firmware PUPs are staged.","","Start the Vita3K installer now?"})){
-      g_pendingInstall=true;return true;
-    }
-  } else {
-    std::vector<std::string> lines={uiText("Imported as:")+" "+FIRMWARE_PUP_NAMES[role],"",uiText("Still needed:")};
-    for(const std::string &name:missing)lines.push_back("   "+name);
-    modalMessage("Firmware PUP imported",lines);
-  }
-  return false;
-}
-
-// ---------------------------------------------------------------------------
-// Full storage browser / file manager. Vita package, license, and firmware
-// installation is exposed as a contextual file action instead of a separate
-// filtered import browser.
-// ---------------------------------------------------------------------------
 static std::string joinPath(const std::string &base,const std::string &name){
   std::string result=base;
   if(!result.empty()&&result.back()=='/')result.pop_back();
   return result+"/"+name;
-}
-
-static std::string foldedKey(std::string value){
-  std::transform(value.begin(),value.end(),value.begin(),[](unsigned char c){return (char)tolower(c);});
-  return value;
 }
 
 static std::string normalizeLocationPath(const std::string &input){
@@ -4177,6 +3387,302 @@ static std::string normalizeLocationPath(const std::string &input){
 }
 
 static std::string pathIdentity(const std::string &path){return foldedKey(normalizeLocationPath(path));}
+
+static bool filesystemRoot(const std::string &path){
+  const std::string normalized=normalizeLocationPath(path);const size_t colon=normalized.find(':');
+  if(colon==std::string::npos)return normalized=="/";
+  for(size_t index=colon+1;index<normalized.size();index++)if(normalized[index]!='/')return false;
+  return true;
+}
+
+static std::string parentFolder(const std::string &path){
+  const std::string normalized=normalizeLocationPath(path);if(filesystemRoot(normalized))return {};
+  const size_t slash=normalized.find_last_of('/');if(slash==std::string::npos)return {};
+  const size_t colon=normalized.find(':');
+  if(colon!=std::string::npos&&slash<=colon+1)return normalized.substr(0,colon+2);
+  return normalized.substr(0,slash);
+}
+
+static std::string fileNameOf(const std::string &path){
+  const std::string normalized=normalizeLocationPath(path);const size_t slash=normalized.find_last_of('/');
+  return slash==std::string::npos?normalized:normalized.substr(slash+1);
+}
+
+static std::string deviceOf(const std::string &path){
+  const size_t colon=path.find(':');return foldedKey(colon==std::string::npos?std::string{}:path.substr(0,colon));
+}
+
+static bool pathAtOrBelow(const std::string &path,const std::string &root){
+  const std::string candidate=pathIdentity(path),base=pathIdentity(root);
+  if(base.empty()||candidate.size()<base.size()||candidate.compare(0,base.size(),base)!=0)return false;
+  return candidate.size()==base.size()||base.back()=='/'||candidate[base.size()]=='/';
+}
+
+static std::string humanBytes(uint64_t value) {
+  static const char *units[]={"B","KiB","MiB","GiB","TiB"};
+  double amount=(double)value;
+  size_t unit=0;
+  while(amount>=1024.0&&unit+1<sizeof(units)/sizeof(*units)){ amount/=1024.0; unit++; }
+  char text[64];
+  snprintf(text,sizeof(text),unit==0?"%.0f %s":"%.1f %s",amount,units[unit]);
+  return text;
+}
+
+struct TaskView { std::string title,detail; double progress=-1; std::string amount; };
+
+// Runs a task on a worker thread behind what view() tells. B sets cancel, if there is one.
+static void runTask(const std::function<void()> &task,std::atomic_bool *cancel,const std::function<TaskView()> &view) {
+  const StayAwake awake;
+  std::atomic_bool complete{false};
+  appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
+  std::thread worker([&]{ task(); complete=true; wakeUi(); });
+  while(!complete){
+    if(!beginUiFrame()){ if(cancel) *cancel=true; waitForNextFrame(); continue; }
+    SDL_Event event;
+    while(pollUiEvent(event)){
+      pumpStick(event);
+      int tx=0,ty=0;
+      touchFeed(event,&tx,&ty);
+      if(cancel&&event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CANCEL) *cancel=true;
+    }
+    const bool cancelled=cancel&&*cancel;
+    const TaskView shown=view();
+    drawStatus(shown.title,cancelled?uiText("Cancelling..."):shown.detail,shown.progress,shown.amount);
+    if(cancel&&!cancelled) drawFooterHints({{"B","Cancel"}});
+    else drawLauncherMark();
+    presentUi();
+    waitForNextFrame(false,100);
+  }
+  worker.join();
+  appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+}
+
+static void runBusyTask(const std::string &title,const std::string &detail,const std::function<void()> &task,
+                        std::atomic_bool *cancel=nullptr,const std::function<std::string()> &progress={}) {
+  runTask(task,cancel,[&]{ return TaskView{uiText(title.c_str()),progress?progress():uiText(detail.c_str()),-1,{}}; });
+}
+
+// True when it has not been cancelled.
+template <typename Work>
+static bool runCancellableTask(const std::string &title,const std::string &detail,Work work,
+                               const std::function<std::string()> &progress={}) {
+  std::atomic_bool cancel{false};
+  runBusyTask(title,detail,[&]{ work(cancel); },&cancel,progress);
+  return !cancel;
+}
+
+// Runs work, which makes the copy.
+static void runTransfer(FileCopy &copy,const std::string &title,const std::function<void()> &work) {
+  runTask(work,&copy.cancelled,[&]{
+    const uint64_t total=copy.total,done=std::min<uint64_t>(copy.done,total);
+    char amount[96];
+    snprintf(amount,sizeof(amount),"%d%%  -  %.1f / %.1f MiB",total?(int)(done*100/total):0,done/1048576.0,total/1048576.0);
+    const std::string item=copy.Item();
+    return TaskView{title,item.empty()?uiText("Preparing transfer..."):item,total?(double)done/total:0.0,amount};
+  });
+}
+
+static bool mountSmbWithUi(const Vita3KLauncher::Storage::SmbShare &share){
+  if(!g_networkReady){
+    modalMessageStatic("Network unavailable",{"Network services could not be initialized."});
+    return false;
+  }
+  std::string error;
+  bool mounted=false;
+  const std::string name=share.name.empty()?share.server:share.name;
+  if(runCancellableTask("Connecting SMB share",name,[&](const std::atomic_bool &cancel){
+    mounted=Vita3KLauncher::Storage::MountSmb(share,&error,&cancel);
+  })&&!mounted) modalMessage("SMB connection failed",{name,uiText(error)});
+  return mounted;
+}
+
+// ---------------------------------------------------------------------------
+// Installing. The emulator's installer has neither USB drives nor network shares: files from there are copied to
+// install/ first. Packages and archives on the SD card are read where they are.
+// ---------------------------------------------------------------------------
+enum class ImportType { Package, License, Firmware, Archive };
+struct ImportFile { std::string path,name; ImportType type; };
+
+static std::string fileExtension(const std::string &name){
+  const size_t dot=name.find_last_of('.');
+  return dot==std::string::npos?std::string{}:foldedKey(name.substr(dot));
+}
+
+static std::optional<ImportType> importType(const std::string &name){
+  const std::string extension=fileExtension(name);
+  if(extension==".pkg") return ImportType::Package;
+  if(extension==".pup") return ImportType::Firmware;
+  if(extension==".rif"||extension==".bin") return ImportType::License;   // (work.bin)
+  if(extension==".vpk"||extension==".zip"||extension==".7z"||extension==".vci") return ImportType::Archive;
+  return {};
+}
+
+// Why a file can't be installed, or nullptr.
+static const char *checkImport(const ImportFile &file){
+  struct stat info{};
+  unsigned char header[8]{};
+  FILE *input=fopen(file.path.c_str(),"rb");
+  const bool read=input&&fstat(fileno(input),&info)==0&&S_ISREG(info.st_mode)&&fread(header,1,sizeof(header),input)==sizeof(header);
+  if(input) fclose(input);
+  if(!read) return "Could not read the selected source file.";
+  switch(file.type){
+    case ImportType::Package:
+      return memcmp(header,"\x7fPKG",4)?"The selected file does not contain a valid Vita PKG header.":nullptr;
+    case ImportType::License:
+      return info.st_size!=512?"A Vita work.bin/.rif license must be exactly 512 bytes.":nullptr;
+    case ImportType::Firmware:
+      return memcmp(header,"SCEUF",5)||info.st_size<(1<<20)||info.st_size>(512LL<<20)?
+        "The selected file does not contain a valid Vita firmware PUP header.":nullptr;
+    case ImportType::Archive: {
+      const std::string extension=fileExtension(file.name);
+      const bool zip=header[0]=='P'&&header[1]=='K'&&(header[2]==0x03||header[2]==0x05||header[2]==0x07);
+      const bool sevenZip=!memcmp(header,"7z\xBC\xAF\x27\x1C",6);
+      return extension==".vci"||(extension==".7z"?sevenZip:zip)?nullptr:"The selected file is not a readable Vita archive.";
+    }
+  }
+  return nullptr;
+}
+
+// Of a package, or of a license. Empty when it has none.
+static std::string readContentId(const ImportFile &file){
+  char id[37]{};
+  FILE *input=fopen(file.path.c_str(),"rb");
+  if(!input) return {};
+  const bool read=fseek(input,file.type==ImportType::Package?0x30:0x10,SEEK_SET)==0&&fread(id,1,36,input)==36;
+  fclose(input);
+  return read&&std::all_of(id,id+36,[](unsigned char c){ return isalnum(c)||c=='-'||c=='_'; })?id:"";
+}
+
+// The licenses beside a package that are for it. Beside an archive, whose package isn't known: all of them.
+static std::vector<ImportFile> findLicenses(const ImportFile &file,const std::string &contentId){
+  const std::string folder=parentFolder(file.path);
+  std::vector<FolderEntry> entries;
+  ListFolder(folder,entries);
+  std::vector<ImportFile> licenses;
+  for(const FolderEntry &entry:entries){
+    if(!entry.file||entry.size!=512||importType(entry.name)!=ImportType::License) continue;
+    const ImportFile license{joinPath(folder,entry.name),entry.name,ImportType::License};
+    if(file.type==ImportType::Archive?foldedKey(entry.name)=="work.bin"||fileExtension(entry.name)==".rif":
+       readContentId(license)==contentId) licenses.push_back(license);
+  }
+  return licenses;
+}
+
+// For a package without a license: the key that the installer makes one of. False: don't install.
+static bool askForZrif(std::string &zrif){
+  static const char *choices[]={"Enter the zRIF license key","Install without a license","Cancel"};
+  const int choice=choicePanel("No license found for this package",choices,3);
+  if(choice!=0) return choice==1;
+  std::vector<char> typed(2048);
+  if(!promptTextAdvanced("zRIF license key","",typed.data(),typed.size(),false,false)) return false;
+  zrif=trim(typed.data());
+  if(zrif.empty()) modalMessageStatic("No key entered",{"Nothing was entered, so the package was not staged."});
+  return !zrif.empty();
+}
+
+// Copies files to install/. What has been copied goes again when one of them fails.
+static bool stageImports(const std::vector<ImportFile> &files){
+  FileCopy copy;
+  bool staged=true;
+  runTransfer(copy,uiText("Importing"),[&]{
+    std::vector<std::string> copied;
+    for(const ImportFile &file:files){
+      const std::string destination=joinPath(INSTALL_DIR,file.name);
+      if(pathIdentity(file.path)==pathIdentity(destination)) continue;
+      copy.done=0;
+      staged=copy.Run(file.path,destination);
+      if(!staged) break;
+      copied.push_back(destination);
+    }
+    if(!staged) for(const std::string &path:copied) remove(path.c_str());
+  });
+  if(!staged){
+    if(copy.cancelled) toastStatic("Import cancelled");
+    else modalMessage("Import failed",{uiText(copy.Error().c_str())});
+  }
+  return staged;
+}
+
+// Starts the installer when the launcher closes. target: a file or a folder. Empty: everything in install/.
+static bool requestInstall(const std::string &target,const std::string &zrif={}){
+  const auto leave=[](const char *path,const std::string &text){
+    return text.empty()?remove(path)==0||errno==ENOENT:writeAtomicText(path,text+"\n");
+  };
+  if(!leave(INSTALL_TARGET,target)||!leave(INSTALL_ZRIF,zrif)){
+    modalMessageStatic("Import failed",{"The one-shot installer request could not be written."});
+    return false;
+  }
+  toastStatic("Starting Vita3K installer");
+  g_pendingInstall=true;
+  return true;
+}
+
+static bool installFile(ImportFile file){
+  const bool onCard=file.path.rfind("sdmc:/",0)==0;
+  const char *error=nullptr;
+  std::string contentId;
+  bool needsLicense=false;
+  std::vector<ImportFile> files{file};   // with its licenses
+  const auto examine=[&]{
+    error=checkImport(file);
+    if(error||file.type==ImportType::License||file.type==ImportType::Firmware) return;
+    if(file.type==ImportType::Package){
+      contentId=readContentId(file);
+      needsLicense=contentId.empty()||
+        !regularFileExists("sdmc:/switch/vita3k/vita/ux0/license/"+contentId.substr(7,9)+"/"+contentId+".rif");
+    }else if(fileExtension(file.name)!=".7z"){
+      // (now, and not after minutes of unpacking)
+      const ArchiveContents contents=archive_inspect(file.path);
+      needsLicense=contents.readable&&contents.package&&!contents.license&&!contents.app_content;
+    }
+    if(!needsLicense) return;
+    const std::vector<ImportFile> licenses=findLicenses(file,contentId);
+    files.insert(files.end(),licenses.begin(),licenses.end());
+    needsLicense=licenses.empty();
+  };
+  if(onCard) examine();
+  else runBusyTask("Reading the file...",file.name,examine);
+  if(error){
+    modalMessageStatic("Import failed",{error});
+    return false;
+  }
+  if(file.type==ImportType::Firmware){
+    static const char *roles[]={"Pre-install firmware","System firmware","System data / font"};
+    const int role=choicePanel("Choose PUP role",roles,3);
+    if(role<0) return false;
+    file.name=FIRMWARE_PUP_NAMES[role];
+    if(!stageImports({file})) return false;
+    std::vector<std::string> missing;
+    if(firmware_local_files_present(&missing))
+      return confirmBoxStatic("Firmware files ready",{"All three Vita firmware PUPs are staged.","","Start the Vita3K installer now?"})&&requestInstall({});
+    std::vector<std::string> lines={uiText("Imported as:")+" "+file.name,"",uiText("Still needed:")};
+    for(const std::string &name:missing) lines.push_back("   "+name);
+    modalMessage("Firmware PUP imported",lines);
+    return false;
+  }
+
+  std::string zrif;
+  if(needsLicense&&!askForZrif(zrif)) return false;
+  const bool inPlace=onCard&&file.type!=ImportType::License;
+  if(!inPlace&&!stageImports(files)) return false;
+  return requestInstall(file.type==ImportType::License?"":inPlace?file.path:joinPath(INSTALL_DIR,file.name),zrif);
+}
+
+// What imports that were cut off have left: a part of a new file, or the file it was to replace.
+static void cleanInstallFolder(){
+  std::vector<FolderEntry> entries;
+  ListFolder(INSTALL_DIR,entries);
+  for(const FolderEntry &entry:entries){
+    const std::string path=joinPath(INSTALL_DIR,entry.name),extension=fileExtension(entry.name);
+    const auto endsWith=[&](const std::string &end){ return path.size()>end.size()&&!path.compare(path.size()-end.size(),end.size(),end); };
+    if(extension==".nx-part"||endsWith(".PUP.part")||endsWith(".import.tmp")) remove(path.c_str());
+    for(const std::string backup:{".nx-old",".import.old"}) if(endsWith(backup)){
+      const std::string original=path.substr(0,path.size()-backup.size());
+      if(regularFileExists(original)) remove(path.c_str());
+      else rename(path.c_str(),original.c_str());
+    }
+  }
+}
 
 static std::vector<std::string> loadFavoriteFolders(){
   std::vector<std::string> paths;std::unordered_set<std::string> seen;
@@ -4238,17 +3744,14 @@ static void startStorageWorker(){
   const auto shares=loadSmbSharesFromStore();
   const bool networkReady=g_networkReady;
   g_storageWorker=std::thread([shares,networkReady]{
-    // (no USB host on the Switch 2: kaiHEN never answers usb:hs)
-#ifndef __SWITCH2__
     Vita3KLauncher::Storage::InitializeUsb();
-#endif
     if(networkReady)for(const auto &share:shares){
       if(g_storageWorkerCancel.load(std::memory_order_acquire))break;
       if(!share.auto_mount)continue;
       std::string error;
       Vita3KLauncher::Storage::MountSmb(share,&error,&g_storageWorkerCancel);
     }
-    SDL_Event event{};event.type=USB_STATUS_EVENT;SDL_PushEvent(&event);
+    wakeUi();
   });
 }
 
@@ -4272,32 +3775,6 @@ static void saveSmbShares(const std::vector<Vita3KLauncher::Storage::SmbShare> &
 
 struct FileClipboard{std::string path;bool move=false;};
 static FileClipboard g_fileClipboard;
-
-static bool filesystemRoot(const std::string &path){
-  const std::string normalized=normalizeLocationPath(path);const size_t colon=normalized.find(':');
-  if(colon==std::string::npos)return normalized=="/";
-  for(size_t index=colon+1;index<normalized.size();index++)if(normalized[index]!='/')return false;
-  return true;
-}
-static std::string parentFolder(const std::string &path){
-  const std::string normalized=normalizeLocationPath(path);if(filesystemRoot(normalized))return {};
-  const size_t slash=normalized.find_last_of('/');if(slash==std::string::npos)return {};
-  const size_t colon=normalized.find(':');
-  if(colon!=std::string::npos&&slash<=colon+1)return normalized.substr(0,colon+2);
-  return normalized.substr(0,slash);
-}
-static std::string fileNameOf(const std::string &path){
-  const std::string normalized=normalizeLocationPath(path);const size_t slash=normalized.find_last_of('/');
-  return slash==std::string::npos?normalized:normalized.substr(slash+1);
-}
-static std::string deviceOf(const std::string &path){
-  const size_t colon=path.find(':');return foldedKey(colon==std::string::npos?std::string{}:path.substr(0,colon));
-}
-static bool pathAtOrBelow(const std::string &path,const std::string &root){
-  const std::string candidate=pathIdentity(path),base=pathIdentity(root);
-  if(base.empty()||candidate.size()<base.size()||candidate.compare(0,base.size(),base)!=0)return false;
-  return candidate.size()==base.size()||base.back()=='/'||candidate[base.size()]=='/';
-}
 
 static bool safeVitaTitleId(const std::string &value){
   return !value.empty()&&value.size()<=32&&
@@ -4351,198 +3828,59 @@ static void removeFavoritePathsBelow(const std::string &root){
   if(!g_fileClipboard.path.empty()&&pathAtOrBelow(g_fileClipboard.path,root))g_fileClipboard={};
 }
 
-static bool removeTreeInternal(const std::string &path){
-  if(filesystemRoot(path))return false;
-  struct stat info{};
-  if(lstat(path.c_str(),&info)!=0)return errno==ENOENT;
-  if(S_ISREG(info.st_mode)||S_ISLNK(info.st_mode))return remove(path.c_str())==0;
-  if(!S_ISDIR(info.st_mode))return false;
-  DIR *directory=opendir(path.c_str());if(!directory)return false;
-  bool ok=true;struct dirent *entry;
-  while(ok&&(entry=readdir(directory))){
-    if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
-    ok=removeTreeInternal(joinPath(path,entry->d_name));
+static void executePaste(const std::string &folder) {
+  const std::string source=g_fileClipboard.path;
+  const bool move=g_fileClipboard.move;
+  struct stat sourceInfo{},destinationInfo{};
+  if(lstat(source.c_str(),&sourceInfo)!=0){
+    modalMessageStatic("Paste failed",{"The copied item is no longer available."});
+    g_fileClipboard={};
+    return;
   }
-  if(closedir(directory)!=0)ok=false;
-  return ok&&rmdir(path.c_str())==0;
-}
-
-struct TransferState{
-  std::atomic<std::uint64_t> total{0},done{0};
-  std::string current,error;
-  std::vector<unsigned char> buffer=std::vector<unsigned char>(1<<18);
-  std::mutex details;
-  std::atomic<bool> cancelled{false};
-};
-
-static void setTransferDetail(TransferState &state,const std::string &current,const std::string &error={}){
-  std::lock_guard<std::mutex> lock(state.details);
-  if(!current.empty())state.current=current;
-  if(!error.empty())state.error=error;
-}
-
-static std::string transferError(TransferState &state){
-  std::lock_guard<std::mutex> lock(state.details);return state.error;
-}
-
-static bool transferFrame(TransferState &state){
-  if(!beginUiFrame()){state.cancelled.store(true);return false;}
-  SDL_Event event;
-  while(pollUiEvent(event)){
-    pumpStick(event);int tx=0,ty=0;
-    touchFeed(event,&tx,&ty);
-    if(event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CANCEL)state.cancelled.store(true);
+  const std::string destination=joinPath(folder,fileNameOf(source));
+  if(pathIdentity(destination)==pathIdentity(source)||(S_ISDIR(sourceInfo.st_mode)&&pathAtOrBelow(destination,source))){
+    modalMessageStatic("Paste failed",{"The destination cannot be inside the source."});
+    return;
   }
-  std::string current;{std::lock_guard<std::mutex> lock(state.details);current=state.current;}
-  const std::uint64_t done=state.done.load(),total=state.total.load();
-  const std::uint64_t progress=total?std::min(done,total):0;
-  char status[96];
-  snprintf(status,sizeof(status),"%d%%  -  %.1f / %.1f MiB",
-           total?(int)(progress*100/total):0,done/1048576.0,total/1048576.0);
-  const bool cancelled=state.cancelled.load();
-  drawStatus(uiText("File transfer"),uiText(cancelled?"Cancelling...":current.c_str()),total?(double)progress/total:0.0,status);
-  if(!cancelled)drawFooterHints({{"B","Cancel"}});
-  presentUi();return !cancelled;
-}
-
-static bool measureTree(const std::string &path,TransferState &state){
-  if(state.cancelled.load())return false;
-  struct stat info{};
-  if(lstat(path.c_str(),&info)!=0){setTransferDetail(state,{},"Source is no longer available");return false;}
-  if(S_ISREG(info.st_mode)){state.total.fetch_add((std::uint64_t)info.st_size);return true;}
-  if(!S_ISDIR(info.st_mode)){setTransferDetail(state,{},"Unsupported file type");return false;}
-  DIR *directory=opendir(path.c_str());
-  if(!directory){setTransferDetail(state,{},"Could not open a source folder");return false;}
-  bool ok=true;struct dirent *entry;
-  while(ok&&!state.cancelled.load()&&(entry=readdir(directory))){
-    if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
-    ok=measureTree(joinPath(path,entry->d_name),state);
-  }
-  if(closedir(directory)!=0)ok=false;
-  return ok;
-}
-
-static bool copyFileAtomic(const std::string &source,const std::string &destination,TransferState &state){
-  setTransferDetail(state,fileNameOf(source));
-  const std::string partial=destination+".nx-part",backup=destination+".nx-old";
-  remove(partial.c_str());
-  FILE *input=fopen(source.c_str(),"rb");
-  if(!input){setTransferDetail(state,{},"Could not open the source file");return false;}
-  FILE *output=fopen(partial.c_str(),"wb");
-  if(!output){fclose(input);setTransferDetail(state,{},"Could not create the destination file");return false;}
-  bool ok=true;
-  while(ok&&!state.cancelled.load()){
-    const size_t count=fread(state.buffer.data(),1,state.buffer.size(),input);
-    if(count){
-      if(fwrite(state.buffer.data(),1,count,output)!=count){setTransferDetail(state,{},"Write failed; check free space and permissions");ok=false;break;}
-      state.done.fetch_add(count);
+  if(lstat(destination.c_str(),&destinationInfo)==0){
+    if(S_ISDIR(sourceInfo.st_mode)){
+      modalMessage("Folder already exists",
+                   {uiText("Choose another destination or rename the folder first."),destination});
+      return;
     }
-    if(count<state.buffer.size()){if(ferror(input)){setTransferDetail(state,{},"Read failed");ok=false;}break;}
-  }
-  if(state.cancelled.load())ok=false;
-  if(ok&&fflush(output)!=0){setTransferDetail(state,{},"Could not flush the destination file");ok=false;}
-  if(ok&&fsync(fileno(output))!=0){setTransferDetail(state,{},"Could not commit the destination file");ok=false;}
-  if(fclose(input)!=0&&ok){setTransferDetail(state,{},"Could not close the source file");ok=false;}
-  if(fclose(output)!=0&&ok){setTransferDetail(state,{},"Could not close the destination file");ok=false;}
-  if(!ok){remove(partial.c_str());return false;}
-  struct stat destinationInfo{};const bool existed=lstat(destination.c_str(),&destinationInfo)==0;
-  if(existed){
-    struct stat oldInfo{};
-    if(lstat(backup.c_str(),&oldInfo)==0||rename(destination.c_str(),backup.c_str())!=0){
-      setTransferDetail(state,{},"Could not preserve the existing destination");remove(partial.c_str());return false;
+    if(!S_ISREG(destinationInfo.st_mode)){
+      modalMessageStatic("Paste failed",{"The destination is not a regular file."});
+      return;
     }
+    if(!confirmBox("Replace existing file?",
+                   {fileNameOf(destination),"",uiText("The existing file will be replaced.")},"Replace")) return;
   }
-  if(rename(partial.c_str(),destination.c_str())!=0){
-    if(existed)rename(backup.c_str(),destination.c_str());
-    setTransferDetail(state,{},"Could not finalize the copied file");remove(partial.c_str());return false;
-  }
-  if(existed)remove(backup.c_str());
-  return true;
-}
-
-static bool copyTree(const std::string &source,const std::string &destination,TransferState &state){
-  struct stat info{};
-  if(lstat(source.c_str(),&info)!=0){setTransferDetail(state,{},"Source is no longer available");return false;}
-  if(S_ISREG(info.st_mode))return copyFileAtomic(source,destination,state);
-  if(!S_ISDIR(info.st_mode)){setTransferDetail(state,{},"Unsupported file type");return false;}
-  if(mkdir(destination.c_str(),0777)!=0){setTransferDetail(state,{},"Could not create a destination folder");return false;}
-  DIR *directory=opendir(source.c_str());
-  if(!directory){setTransferDetail(state,{},"Could not open a source folder");return false;}
-  bool ok=true;struct dirent *entry;
-  while(ok&&!state.cancelled.load()&&(entry=readdir(directory))){
-    if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
-    ok=copyTree(joinPath(source,entry->d_name),joinPath(destination,entry->d_name),state);
-  }
-  if(closedir(directory)!=0&&ok){setTransferDetail(state,{},"Could not close a source folder");ok=false;}
-  return ok&&!state.cancelled.load();
-}
-
-static bool enoughFreeSpace(const std::string &folder,std::uint64_t bytes){
-  struct statvfs info{};
-  if(statvfs(folder.c_str(),&info)!=0||!info.f_frsize)return true;
-  return bytes<=static_cast<std::uint64_t>(info.f_bavail)*info.f_frsize;
-}
-
-static bool executePaste(const std::string &folder){
-  if(g_fileClipboard.path.empty())return false;
-  struct stat sourceInfo{};
-  if(lstat(g_fileClipboard.path.c_str(),&sourceInfo)!=0){
-    modalMessageStatic("Paste failed",{"The copied item is no longer available."});g_fileClipboard={};return false;
-  }
-  const std::string destination=joinPath(folder,fileNameOf(g_fileClipboard.path));
-  if(pathIdentity(destination)==pathIdentity(g_fileClipboard.path)||
-     (S_ISDIR(sourceInfo.st_mode)&&pathAtOrBelow(destination,g_fileClipboard.path))){
-    modalMessageStatic("Paste failed",{"The destination cannot be inside the source."});return false;
-  }
-  struct stat destinationInfo{};const bool exists=lstat(destination.c_str(),&destinationInfo)==0;
-  if(exists&&S_ISDIR(sourceInfo.st_mode)){
-    modalMessage("Folder already exists",{uiText("Choose another destination or rename the folder first."),destination});return false;
-  }
-  if(exists&&!S_ISREG(destinationInfo.st_mode)){
-    modalMessageStatic("Paste failed",{"The destination is not a regular file."});return false;
-  }
-  if(exists&&!confirmBox("Replace existing file?",{fileNameOf(destination),"",uiText("The existing file will be replaced.")},"Replace"))return false;
-
-  const bool sameDevice=deviceOf(g_fileClipboard.path)==deviceOf(destination);
-  if(g_fileClipboard.move&&sameDevice){
-    const std::string backup=destination+".nx-old";bool preserved=false;
-    if(exists){
-      struct stat backupInfo{};
-      if(lstat(backup.c_str(),&backupInfo)==0||rename(destination.c_str(),backup.c_str())!=0){
-        modalMessageStatic("Move failed",{"Could not preserve the existing destination."});return false;
-      }
-      preserved=true;
-    }
-    if(rename(g_fileClipboard.path.c_str(),destination.c_str())==0){
-      if(preserved)remove(backup.c_str());
-      replaceFavoritePathPrefix(g_fileClipboard.path,destination);g_fileClipboard={};
-      toastStatic("Move complete");return true;
-    }
-    if(preserved)rename(backup.c_str(),destination.c_str());
+  if(move&&deviceOf(source)==deviceOf(destination)&&RenameOver(source,destination)){
+    g_rescanAfterSettings=true;
+    replaceFavoritePathPrefix(source,destination);
+    g_fileClipboard={};
+    toastStatic("Move complete");
+    return;
   }
 
-  TransferState state;setTransferDetail(state,uiText("Preparing transfer..."));
-  bool ok=false;std::atomic<bool> complete{false};
-  appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
-  std::thread worker([&](){
-    ok=measureTree(g_fileClipboard.path,state);
-    if(ok&&!state.cancelled.load()&&!enoughFreeSpace(folder,state.total.load())){
-      setTransferDetail(state,{},"The destination does not have enough available space");ok=false;
-    }
-    if(ok&&!state.cancelled.load())ok=copyTree(g_fileClipboard.path,destination,state);
-    complete.store(true,std::memory_order_release);
+  FileCopy copy;
+  bool copied=false,moved=false;
+  runTransfer(copy,uiText("File transfer"),[&]{
+    copied=copy.Run(source,destination);
+    moved=copied&&move&&RemoveTree(source);
   });
-  while(!complete.load(std::memory_order_acquire)){transferFrame(state);waitForNextFrame();}
-  worker.join();appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
-  if(!ok&&S_ISDIR(sourceInfo.st_mode))removeTreeInternal(destination);
-  if(ok&&g_fileClipboard.move){
-    if(removeTreeInternal(g_fileClipboard.path))replaceFavoritePathPrefix(g_fileClipboard.path,destination);
-    else {modalMessageStatic("Move incomplete",{"The copy completed, but the original could not be removed completely.","Review both locations before trying again."});ok=false;}
+  if(!copied){
+    const std::string error=copy.Error();
+    if(error.empty()) toastStatic("Transfer cancelled");
+    else modalMessage("Transfer failed",{uiText(error)});
+    return;
   }
-  if(ok){if(g_fileClipboard.move)g_fileClipboard={};toastStatic("Transfer complete");}
-  else if(state.cancelled.load()){toastStatic("Transfer cancelled");}
-  else {const std::string error=transferError(state);modalMessage("Transfer failed",{error.empty()?uiText("The file transfer could not be completed."):uiText(error)});}
-  return ok;
+  g_rescanAfterSettings=true;
+  if(moved) replaceFavoritePathPrefix(source,destination);
+  if(move) g_fileClipboard={};
+  if(move&&!moved) modalMessageStatic("Move incomplete",{"The copy completed, but the original could not be removed completely.",
+                                                        "Review both locations before trying again."});
+  else toastStatic("Transfer complete");
 }
 
 static std::string nextSmbId(){
@@ -4555,118 +3893,136 @@ static std::string nextSmbId(){
   return {};
 }
 
-static bool validSmbSubpath(const std::string &path){
-  if(path.find(':')!=std::string::npos||path.find('\\')!=std::string::npos)return false;
-  size_t start=0;
-  while(start<=path.size()){
-    const size_t slash=path.find('/',start);
-    const std::string part=path.substr(start,slash==std::string::npos?std::string::npos:slash-start);
-    if(part=="."||part=="..")return false;
-    if(slash==std::string::npos)break;
-    start=slash+1;
-  }
-  return true;
-}
-
-static bool editSmbShare(Vita3KLauncher::Storage::SmbShare &share,bool creating){
-  using Vita3KLauncher::Storage::SmbShare;
-  SmbShare edited=share;
-  if(creating){edited.id=nextSmbId();edited.auto_mount=true;}
-  constexpr int saveRow=8,rowCount=9;
+static bool editSmbShare(Vita3KLauncher::Storage::SmbShare &share,bool creating) {
+  const SettingsPage open;
+  Vita3KLauncher::Storage::SmbShare edited=share;
+  if(creating) edited.id=nextSmbId();
+  constexpr int fieldCount=7,saveRow=7,totalRows=8;
   int sel=0;
-  auto clean=[&](){
-    edited.name=trim(edited.name);edited.server=trim(edited.server);
-    edited.share=trim(edited.share);edited.path=trim(edited.path);
-    edited.user=trim(edited.user);edited.domain=trim(edited.domain);
-    if(edited.server.rfind("smb://",0)==0)edited.server.erase(0,6);
-    while(!edited.server.empty()&&edited.server.back()=='/')edited.server.pop_back();
-    std::replace(edited.share.begin(),edited.share.end(),'\\','/');
-    std::replace(edited.path.begin(),edited.path.end(),'\\','/');
-    while(!edited.share.empty()&&edited.share.front()=='/')edited.share.erase(edited.share.begin());
-    while(!edited.share.empty()&&edited.share.back()=='/')edited.share.pop_back();
-    while(!edited.path.empty()&&edited.path.front()=='/')edited.path.erase(edited.path.begin());
-    while(!edited.path.empty()&&edited.path.back()=='/')edited.path.pop_back();
+  bool done=false,saved=false;
+  beginScreenFx();
+
+  auto cleanServer=[&](){
+    edited.server=trim(edited.server);
+    if(edited.server.rfind("smb://",0)==0) edited.server.erase(0,6);
+    while(!edited.server.empty()&&edited.server.back()=='/') edited.server.pop_back();
   };
-  auto validate=[&](){
-    clean();
-    if(edited.id.empty()){modalMessageStatic("SMB limit reached",{"No free SMB device identifier is available."});return false;}
-    if(edited.name.empty()){modalMessageStatic("Display name required",{"Enter a name used to identify this share in Vita3K."});return false;}
-    if(edited.server.empty()||edited.server.find('/')!=std::string::npos||edited.server.find('\\')!=std::string::npos){
-      modalMessageStatic("Invalid SMB server",{"Enter only a host name or IP address.","Example: 192.168.1.20"});return false;
+  auto cleanShare=[&](){
+    std::string combined=trim(edited.share);
+    if(!edited.path.empty()) combined+="/"+edited.path;
+    std::replace(combined.begin(),combined.end(),'\\','/');
+    while(!combined.empty()&&combined.front()=='/') combined.erase(combined.begin());
+    while(!combined.empty()&&combined.back()=='/') combined.pop_back();
+    std::string normalized; bool slash=false;
+    for(char value:combined){
+      if(value=='/'){ if(slash) continue; slash=true; }
+      else slash=false;
+      normalized+=value;
     }
-    if(edited.share.empty()||edited.share.find('/')!=std::string::npos||!validSmbSubpath(edited.share)||!validSmbSubpath(edited.path)){
-      modalMessageStatic("Invalid shared folder",{"Enter the Windows share name separately from its optional start folder.","The path cannot contain . or .. components."});return false;
+    size_t separator=normalized.find('/');
+    edited.share=trim(normalized.substr(0,separator));
+    edited.path=separator==std::string::npos?std::string{}:trim(normalized.substr(separator+1));
+  };
+  auto sharedFolder=[&](){ return edited.path.empty()?edited.share:edited.share+"/"+edited.path; };
+  auto validate=[&](){
+    if(edited.id.empty()){ modalMessageStatic("SMB limit reached",{"No free SMB device identifier is available."}); return false; }
+    edited.name=trim(edited.name); cleanServer(); cleanShare();
+    if(edited.name.empty()){ modalMessageStatic("Display name required",{"Enter a name used to identify this share in Vita3K."}); return false; }
+    if(edited.server.empty()||edited.server.find('/')!=std::string::npos||edited.server.find('\\')!=std::string::npos){
+      modalMessageStatic("Invalid SMB server",{"Enter only a host name or IP address.","Example: 192.168.1.20"}); return false;
+    }
+    bool invalidPath=edited.share.empty()||edited.share.find(':')!=std::string::npos;
+    size_t start=0;
+    while(!invalidPath&&start<=edited.path.size()){
+      size_t slash=edited.path.find('/',start);
+      std::string component=trim(edited.path.substr(start,slash==std::string::npos?std::string::npos:slash-start));
+      if((component.empty()&&!edited.path.empty())||component=="."||component==".."||component.find(':')!=std::string::npos) invalidPath=true;
+      if(slash==std::string::npos) break;
+      start=slash+1;
+    }
+    if(invalidPath){
+      modalMessageStatic("Invalid SMB share",{"Enter a share name, optionally followed by folders.","Do not include a drive letter or smb:// prefix."}); return false;
     }
     return true;
   };
-  auto editText=[&](int field){
-    char buffer[512];const char *title="SMB value";const std::string *value=nullptr;bool password=false,allowEmpty=false;
-    switch(field){
-      case 0:title="Display name";value=&edited.name;break;
-      case 1:title="Server or IP address";value=&edited.server;break;
-      case 2:title="Shared folder";value=&edited.share;break;
-      case 3:title="Optional start folder";value=&edited.path;allowEmpty=true;break;
-      case 4:title="Username (optional)";value=&edited.user;allowEmpty=true;break;
-      case 5:title="Password (optional)";value=&edited.password;password=true;allowEmpty=true;break;
-      case 6:title="Domain (optional)";value=&edited.domain;allowEmpty=true;break;
-      default:return;
-    }
-    if(promptTextAdvanced(title,value->c_str(),buffer,sizeof(buffer),password,allowEmpty)){
-      switch(field){
-        case 0:edited.name=buffer;break;case 1:edited.server=buffer;break;
-        case 2:edited.share=buffer;break;case 3:edited.path=buffer;break;
-        case 4:edited.user=buffer;break;case 5:edited.password=buffer;break;
-        case 6:edited.domain=buffer;break;
-      }
+  auto editField=[&](int index){
+    char value[256]; bool accepted=false;
+    if(index==0) accepted=promptTextAdvanced("SMB display name",edited.name.c_str(),value,sizeof(value),false,false,
+      "Friendly name shown in the Vita3K file browser.","Example: Living room NAS");
+    else if(index==1) accepted=promptTextAdvanced("Server or IP address",edited.server.c_str(),value,sizeof(value),false,false,
+      "Enter the network host only. Do not include smb:// or a folder.","Example: 192.168.1.20 or NAS.local");
+    else if(index==2){ std::string folder=sharedFolder(); accepted=promptTextAdvanced("Shared folder",folder.c_str(),value,sizeof(value),false,false,
+      "Enter the share and an optional folder path inside it.","Nested folders are supported."); }
+    else if(index==3) accepted=promptTextAdvanced("Username",edited.user.c_str(),value,sizeof(value),false,true,
+      "Account used by the SMB server. Leave blank for guest access.","Leave blank for guest");
+    else if(index==4) accepted=promptTextAdvanced("Password",edited.password.c_str(),value,sizeof(value),true,true,
+      "Password for the SMB account. It is stored in launcher.ini.","Leave blank when no password is required");
+    else if(index==5) accepted=promptTextAdvanced("Workgroup",edited.domain.c_str(),value,sizeof(value),false,true,
+      "Usually optional on a home network.","Example: WORKGROUP, or leave blank");
+    if(!accepted) return;
+    if(index==0) edited.name=value;
+    else if(index==1){ edited.server=value; cleanServer(); }
+    else if(index==2){ edited.share=value; edited.path.clear(); cleanShare(); }
+    else if(index==3) edited.user=value;
+    else if(index==4) edited.password=value;
+    else if(index==5) edited.domain=value;
+    beginScreenFx();
+  };
+  auto activate=[&](){
+    if(sel<6) editField(sel);
+    else if(sel==6) edited.auto_mount=!edited.auto_mount;
+    else if(validate()){
+      share=std::move(edited); saved=true; done=true;
     }
   };
-  static const char *labels[rowCount]={"Display name","Server","Shared folder","Start folder","Username","Password","Domain","Connect at startup","Save share"};
-  const SettingsPage open;
+
+  static const char *labels[totalRows]={"Display name","Server / IP address","Shared folder","Username","Password",
+                                        "Workgroup","Connect at startup",""};
   const auto row=[&](int index){
-    const auto required=[](const std::string &value){ return value.empty()?uiText("Not set"):value; };
-    const std::string values[]={required(edited.name),required(edited.server),required(edited.share),
-      edited.path.empty()?uiText("Root"):edited.path,
+    const std::string values[fieldCount-1]={
+      edited.name.empty()?uiText("Not set"):edited.name,
+      edited.server.empty()?uiText("Not set"):edited.server,
+      edited.share.empty()?uiText("Not set"):sharedFolder(),
       edited.user.empty()?uiText("Guest"):edited.user,
-      edited.password.empty()?uiText("Not set"):std::string(std::min<size_t>(edited.password.size(),12),'*'),
-      edited.domain.empty()?uiText("Default"):edited.domain};
+      edited.password.empty()?uiText("Not set"):std::string(std::min<size_t>(16,edited.password.size()),'*'),
+      edited.domain.empty()?uiText("Optional"):edited.domain
+    };
     ui::Row item;
-    item.label=tr(labels[index]);
+    item.label=tr(index==saveRow?(creating?"Connect and save":"Save changes"):labels[index]);
     if(index==saveRow) item.icon=ui::Icon::Check;
-    else if(index==saveRow-1){ item.kind=ui::Row::Toggle; item.on=edited.auto_mount; }
+    else if(index==fieldCount-1){ item.kind=ui::Row::Toggle; item.on=edited.auto_mount; }
     else { item.kind=ui::Row::Opens; item.value=values[index]; }
     return item;
   };
   ui::List list;
   const PageScope page([&]{
-    list.Layout(drawPageFrame(uiText(creating?"Add SMB share":"Edit SMB share"),creating?std::string{}:edited.name),rowCount,
-                {{0,""},{saveRow,""}},g_rail!=nullptr);
+    const SDL_FRect panel=drawPageFrame(uiText(creating?"Add SMB network share":"Edit SMB network share"),edited.name);
+    list.Layout(panel,totalRows,{{0,""},{saveRow,""}});
     drawRows(list,sel,row);
+    static const char *help[totalRows]={
+      "A friendly name shown only in Vita3K.","The host name or IP of your SMB server.","The share name and optional folder path.",
+      "Leave blank when the share allows guests.","The password for the selected account.","Usually optional on home networks.",
+      "Reconnect this share when the launcher opens.","Validate the fields and connect to the share."
+    };
+    const SDL_FRect &rows=list.PanelRect();
+    ui::Line({rows.x+30,rows.y+rows.h+14,rows.w-60,30},tr(help[sel]),18,ui::SOFT);
+    const std::string address="smb://"+(edited.server.empty()?std::string("server"):edited.server)+"/"+
+                              (edited.share.empty()?std::string("share"):sharedFolder());
+    ui::Line({rows.x+30,rows.y+rows.h+44,rows.w-60,30},address,18,ui::BLUE,-1,true);
   });
-  beginScreenFx();
-  for(;;){
-    if(!beginUiFrame()||railLeaving())return false;
-    SDL_Event event;navRepeat();
-    while(pollUiEvent(event)){
-      const RowInput input=rowInput(event,list,rowCount,sel,row);
-      if(input.kind==RowInput::Back)return false;
-      if(input.kind==RowInput::Choose){
-        if(sel<saveRow-1){editText(sel);clean();}
-        else if(sel==saveRow-1)edited.auto_mount=!edited.auto_mount;
-        else if(validate()){share=std::move(edited);return true;}
-      } else if(input.kind==RowInput::Button&&input.value==BTN_X){
-        static const char *help[rowCount]={
-          "Friendly name shown by Vita3K.","Computer name or IP address; do not include smb://.",
-          "The exported Windows or Samba share name.","Optional folder opened inside the share.",
-          "Leave empty for guest access.","Stored locally in launcher.ini; leave empty for guest access.",
-          "Optional Windows domain or workgroup.","Connect this share when the launcher starts.",
-          "Validate and save this network share."};
-        showHelpCard("SMB network share",labels[sel],"SMB configuration",help[sel],nullptr,"Library & storage");
-      }
+  while(!done){
+    if(!beginUiFrame()||railLeaving()) break;
+    SDL_Event event; navRepeat();
+    while(!done&&pollUiEvent(event)){
+      const RowInput input=rowInput(event,list,totalRows,sel,row);
+      if(input.kind==RowInput::Back) done=true;
+      else if(input.kind==RowInput::Choose) activate();
     }
     g_page();
-    drawPageHints({{"A",sel==saveRow?"Save":sel==saveRow-1?"Change":"Edit"},{"X","Info"},{"B","Cancel"}});
-    drawFadeIn();presentUi();waitForNextFrame();
+    drawPageHints({{"A",sel==saveRow?"Save":sel==fieldCount-1?"Change":"Edit"},{"B","Cancel"}});
+    drawFadeIn(); presentUi(); waitForNextFrame();
   }
+  return saved;
 }
 
 static const char *smbStateText(const Vita3KLauncher::Storage::SmbShare &share){
@@ -4717,36 +4073,33 @@ static void networkSharesScreen(){
         SmbShare share;
         if(editSmbShare(share,true)){
           shares.push_back(share);saveSmbShares(shares);
-          if(g_networkReady){std::string error;if(!mountSmbWithUi(share,false,error))modalMessage("SMB connection failed",{error});}
-          else modalMessageStatic("Network unavailable",{"The share was saved, but network services could not be initialized."});
+          mountSmbWithUi(share);
           sel=(int)shares.size();rebuild=true;
         }
         continue;
       }
-      SmbShare &share=shares[sel-1];const bool registered=IsSmbMounted(share.id);
-      const bool mounted=GetSmbConnectionState(share.id)==SmbConnectionState::Connected;
-      const char *actions[]={mounted?"Disconnect":(registered?"Reconnect":"Connect"),"Edit","Toggle connect at startup","Remove"};
+      SmbShare &share=shares[sel-1];
+      const bool mounted=IsSmbMounted(share.id);
+      const char *actions[]={mounted?"Disconnect":"Connect","Edit","Toggle connect at startup","Remove"};
       const int action=dropdown(list.RowRect(sel),actions,4,-1,true);
       if(action==0){
         std::string error;
-        if(mounted){if(!UnmountSmb(share.id,&error))modalMessage("SMB disconnect failed",{error});}
-        else if(registered){if(!mountSmbWithUi(share,true,error))modalMessage("SMB reconnect failed",{error});}
-        else if(!g_networkReady)modalMessageStatic("Network unavailable",{"Network services could not be initialized."});
-        else if(!mountSmbWithUi(share,false,error))modalMessage("SMB connection failed",{error});
+        if(!mounted)mountSmbWithUi(share);
+        else if(!UnmountSmb(share.id,&error))modalMessage("SMB disconnect failed",{uiText(error)});
         rebuild=true;
       } else if(action==1){
         SmbShare edited=share;
         if(editSmbShare(edited,false)){
           std::string error;
-          if(registered&&!UnmountSmb(share.id,&error)){modalMessage("SMB disconnect failed",{error});continue;}
+          if(!UnmountSmb(share.id,&error)){modalMessage("SMB disconnect failed",{uiText(error)});continue;}
           share=std::move(edited);saveSmbShares(shares);
-          if((registered||share.auto_mount)&&g_networkReady&&!mountSmbWithUi(share,false,error))modalMessage("SMB connection failed",{error});
+          if(mounted||share.auto_mount)mountSmbWithUi(share);
           rebuild=true;
         }
       } else if(action==2){share.auto_mount=!share.auto_mount;saveSmbShares(shares);rebuild=true;}
       else if(action==3&&confirmBox("Remove SMB share?",{share.name,"",uiText("No files on the server will be deleted.")},"Remove")){
         std::string error;
-        if(registered&&!UnmountSmb(share.id,&error)){modalMessage("SMB disconnect failed",{error});continue;}
+        if(!UnmountSmb(share.id,&error)){modalMessage("SMB disconnect failed",{uiText(error)});continue;}
         const std::string root=SmbRootPath(share.id);shares.erase(shares.begin()+sel-1);saveSmbShares(shares);
         removeFavoritePathsBelow(root);sel=std::max(0,sel-1);rebuild=true;
       }
@@ -4762,11 +4115,7 @@ static bool ensurePathMounted(const std::string &path){
   for(const auto &share:loadSmbSharesFromStore()){
     const std::string root=Vita3KLauncher::Storage::SmbRootPath(share.id);
     if(pathAtOrBelow(path,root)){
-      if(Vita3KLauncher::Storage::IsSmbMounted(share.id))return true;
-      if(!g_networkReady){modalMessageStatic("Network unavailable",{"Network services could not be initialized."});return false;}
-      std::string error;
-      if(mountSmbWithUi(share,false,error))return true;
-      modalMessage("SMB connection failed",{share.name,uiText(error)});return false;
+      return Vita3KLauncher::Storage::IsSmbMounted(share.id)||mountSmbWithUi(share);
     }
   }
   return true;
@@ -4818,25 +4167,21 @@ static std::vector<BrowserItem> browserItems(const std::string &current,bool &op
     items.push_back({uiText(pinned?"Unpin folder":"Pin folder"),current,BrowserItemKind::Favorite,true});
   }
   items.push_back({uiText("Parent folder"),parentFolder(current),BrowserItemKind::Up,true});
-  DIR *directory=opendir(current.c_str());
-  if(!directory){opened=false;return items;}
-  std::vector<BrowserItem> entries;struct dirent *entry;
-  while((entry=readdir(directory))){
-    if(!strcmp(entry->d_name,".")||!strcmp(entry->d_name,".."))continue;
-    const std::string path=joinPath(current,entry->d_name);struct stat info{};
-    bool isDirectory=entry->d_type==DT_DIR;
-    if(entry->d_type==DT_UNKNOWN||entry->d_type==DT_LNK){if(stat(path.c_str(),&info)!=0)continue;isDirectory=S_ISDIR(info.st_mode);}
-    else if(!isDirectory&&stat(path.c_str(),&info)!=0)continue;
-    if(imageOnly&&!isDirectory){
+  std::vector<FolderEntry> listed;
+  if(!ListFolder(current,listed)&&listed.empty()){opened=false;return items;}
+  std::vector<BrowserItem> entries;
+  for(const FolderEntry &entry:listed){
+    if(!entry.folder&&!entry.file)continue;
+    const std::string path=joinPath(current,entry.name);
+    if(imageOnly&&!entry.folder){
       const size_t dot=path.find_last_of('.');std::string extension=dot==std::string::npos?std::string{}:path.substr(dot);
       std::transform(extension.begin(),extension.end(),extension.begin(),[](unsigned char value){return (char)std::tolower(value);});
       if(extension!=".png"&&extension!=".jpg"&&extension!=".jpeg"&&extension!=".webp"&&extension!=".bmp")continue;
     }
-    entries.push_back({std::string(entry->d_name)+(isDirectory?"/":""),path,
-      isDirectory?BrowserItemKind::Directory:BrowserItemKind::File,isDirectory,
-      isDirectory?std::string{}:browseFmtSize((long long)info.st_size)});
+    entries.push_back({entry.name+(entry.folder?"/":""),path,
+      entry.folder?BrowserItemKind::Directory:BrowserItemKind::File,entry.folder,
+      entry.folder?std::string{}:humanBytes(entry.size)});
   }
-  closedir(directory);
   std::sort(entries.begin(),entries.end(),[](const BrowserItem &left,const BrowserItem &right){
     if(left.directory!=right.directory)return left.directory>right.directory;
     return strcasecmp(left.label.c_str(),right.label.c_str())<0;
@@ -4870,19 +4215,8 @@ static bool toggleFavorite(const std::string &path){
 }
 
 static bool installBrowserFile(const BrowserItem &item){
-  if(item.kind!=BrowserItemKind::File)return false;
-  struct stat info{};
-  if(stat(item.path.c_str(),&info)!=0||!S_ISREG(info.st_mode)||info.st_size<=0){
-    modalMessageStatic("File unavailable",{"The selected file is no longer available."});return false;
-  }
-  ImportFileType type;
-  if(importFileType(item.label,ImportKind::PackageLicense,&type)){
-    return stagePackageOrLicense({item.path,fileNameOf(item.path),parentFolder(item.path),(long long)info.st_size,type});
-  }
-  if(importFileType(item.label,ImportKind::FirmwarePup,&type)){
-    return stageFirmwarePup({item.path,fileNameOf(item.path),parentFolder(item.path),(long long)info.st_size,type});
-  }
-  return false;
+  const auto type=importType(item.path);
+  return type&&installFile({item.path,fileNameOf(item.path),*type});
 }
 
 static bool browserFolderIsVitaContent(const std::string &path){
@@ -4895,34 +4229,20 @@ static bool browserFolderIsVitaContent(const std::string &path){
   }
   return false;
 }
-static bool installBrowserFolder(const BrowserItem &item){
-  if(item.kind!=BrowserItemKind::Directory)return false;
-  if(remove(INSTALL_ZRIF)!=0&&errno!=ENOENT){
-    modalMessageStatic("Import failed",{"A stale zRIF request could not be removed."});return false;
-  }
-  if(!writeAtomicText(INSTALL_TARGET,item.path+"\n")){
-    modalMessageStatic("Import failed",{"The one-shot installer request could not be written."});return false;
-  }
-  toastStatic("Starting Vita3K installer");
-  g_pendingInstall=true;return true;
-}
 
 static bool browserActions(const BrowserItem &item,const SDL_FRect &row){
   if(item.kind!=BrowserItemKind::Directory&&item.kind!=BrowserItemKind::File)return false;
   enum Action{Install,Copy,Move,Rename,Pin};
   std::vector<Action> actions;std::vector<std::string> labels;
-  ImportFileType importType;bool installable=false;
   if(item.kind==BrowserItemKind::File){
-    if(importFileType(item.label,ImportKind::PackageLicense,&importType)){
-      installable=true;actions.push_back(Install);
-      labels.push_back(importType==ImportFileType::Package?"Install Vita package"
-        :importType==ImportFileType::Archive?(fileExtensionLower(item.path)==".vpk"?"Install Vita app (VPK)":"Install Vita archive")
-        :"Install Vita license");
-    } else if(importFileType(item.label,ImportKind::FirmwarePup,&importType)){
-      installable=true;actions.push_back(Install);labels.push_back("Use as Vita firmware");
+    if(const auto type=importType(item.path)){
+      actions.push_back(Install);
+      labels.push_back(*type==ImportType::Package?"Install Vita package":*type==ImportType::Firmware?"Use as Vita firmware":
+        *type==ImportType::License?"Install Vita license":
+        fileExtension(item.path)==".vpk"?"Install Vita app (VPK)":"Install Vita archive");
     }
-  } else if(item.kind==BrowserItemKind::Directory&&browserFolderIsVitaContent(item.path)){
-    installable=true;actions.push_back(Install);labels.push_back("Install Vita content (folder)");
+  } else if(item.path.rfind("sdmc:/",0)==0&&browserFolderIsVitaContent(item.path)){   // (the installer only has the SD card)
+    actions.push_back(Install);labels.push_back("Install Vita content (folder)");
   }
   actions.push_back(Copy);labels.push_back("Copy");
   actions.push_back(Move);labels.push_back("Move");
@@ -4936,7 +4256,7 @@ static bool browserActions(const BrowserItem &item,const SDL_FRect &row){
   const int selected=dropdown(row,choices.data(),(int)choices.size(),-1,true);
   if(selected<0||selected>=(int)actions.size())return false;
   switch(actions[selected]){
-    case Install:return installable&&(item.kind==BrowserItemKind::Directory?installBrowserFolder(item):installBrowserFile(item));
+    case Install:return item.kind==BrowserItemKind::Directory?requestInstall(item.path):installBrowserFile(item);
     case Copy:g_fileClipboard={item.path,false};toastStatic("Copied to clipboard");return false;
     case Move:g_fileClipboard={item.path,true};toastStatic("Move queued");return false;
     case Rename:{
@@ -4947,7 +4267,7 @@ static bool browserActions(const BrowserItem &item,const SDL_FRect &row){
       const std::string destination=joinPath(parentFolder(item.path),newName);struct stat destinationInfo{};
       if(lstat(destination.c_str(),&destinationInfo)==0){modalMessageStatic("Rename failed",{"An item with that name already exists."});return false;}
       if(rename(item.path.c_str(),destination.c_str())!=0){modalMessage("Rename failed",{strerror(errno)});return false;}
-      replaceFavoritePathPrefix(item.path,destination);toastStatic("Renamed");return true;
+      replaceFavoritePathPrefix(item.path,destination);g_rescanAfterSettings=true;toastStatic("Renamed");return true;
     }
     case Pin:return toggleFavorite(item.path);
   }
@@ -4980,14 +4300,23 @@ static bool runFileBrowser(std::string *selectedImage=nullptr,const std::string 
     list.Layout(panel,(int)items.size(),groups,true);
     drawRows(list,sel,row);
   });
+  std::string left;   // the folder that was open before its parent
   const auto enter=[&](const std::string &path){current=path;sel=0;};
+  const auto leave=[&](const std::string &parent){left=current;enter(parent);};
   std::uint64_t usbGeneration=Vita3KLauncher::Storage::UsbStatusGeneration();
   beginScreenFx();
   for(;;){
-    bool opened=false;items=browserItems(current,opened,imageMode);
+    bool opened=false;
+    // (the network can take a while)
+    if(deviceOf(current).rfind("v3ksmb_",0)==0)
+      runBusyTask("Reading network folder",current,[&]{items=browserItems(current,opened,imageMode);});
+    else items=browserItems(current,opened,imageMode);
     if(!opened){modalMessage("Folder unavailable",{current,"",uiText("The device may be disconnected.")});enter({});continue;}
     const int count=(int)items.size();
     if(!count){current.clear();continue;}
+    if(!left.empty())for(int index=0;index<count;index++)
+      if(items[index].kind!=BrowserItemKind::Up&&pathIdentity(items[index].path)==pathIdentity(left))sel=index;
+    left.clear();
     sel=std::clamp(sel,0,count-1);
     list.Reset();
     bool rebuild=false;
@@ -4998,8 +4327,8 @@ static bool runFileBrowser(std::string *selectedImage=nullptr,const std::string 
       if(generation!=usbGeneration){
         usbGeneration=generation;
         if(!current.empty()&&isUsbStoragePath(current)){
-          DIR *test=opendir(current.c_str());
-          if(test)closedir(test);else {modalMessageStatic("USB storage removed",{"The current USB device was disconnected."});enter({});rebuild=true;continue;}
+          struct stat info{};
+          if(stat(current.c_str(),&info)!=0){modalMessageStatic("USB storage removed",{"The current USB device was disconnected."});enter({});rebuild=true;continue;}
         } else if(current.empty()){rebuild=true;continue;}
       }
       SDL_Event event;navRepeat();
@@ -5009,9 +4338,9 @@ static bool runFileBrowser(std::string *selectedImage=nullptr,const std::string 
         const BrowserItem item=items[sel];
         if(input.kind==RowInput::Back){
           if(current.empty())return g_pendingInstall;
-          enter(parentFolder(current));rebuild=true;
+          leave(parentFolder(current));rebuild=true;
         } else if(input.kind==RowInput::Button){
-          if(input.value==SDL_CONTROLLER_BUTTON_START&&current.empty()&&!item.storageId.empty()){
+          if(Vita3KLauncher::Storage::CanEjectUsb&&input.value==SDL_CONTROLLER_BUTTON_START&&current.empty()&&!item.storageId.empty()){
             if(confirmBox("Safely eject USB?",{item.label,uiText("Close files using this drive before ejecting.")})){
               std::string error;
               if(Vita3KLauncher::Storage::SafelyEjectUsb(item.storageId,&error)){
@@ -5026,14 +4355,11 @@ static bool runFileBrowser(std::string *selectedImage=nullptr,const std::string 
           switch(item.kind){
             case BrowserItemKind::Paste:executePaste(current);rebuild=true;break;
             case BrowserItemKind::Favorite:toggleFavorite(current);rebuild=true;break;
-            case BrowserItemKind::Up:case BrowserItemKind::Directory:enter(item.path);rebuild=true;break;
+            case BrowserItemKind::Up:leave(item.path);rebuild=true;break;
+            case BrowserItemKind::Directory:enter(item.path);rebuild=true;break;
             case BrowserItemKind::ManageSmb:networkSharesScreen();rebuild=true;break;
             case BrowserItemKind::Location:case BrowserItemKind::Smb:
-              if(ensurePathMounted(item.path)){
-                DIR *test=opendir(item.path.c_str());
-                if(test){closedir(test);enter(item.path);rebuild=true;}
-                else modalMessage("Location unavailable",{item.path});
-              }
+              if(ensurePathMounted(item.path)){enter(item.path);rebuild=true;}
               break;
             case BrowserItemKind::File:
               if(imageMode){*selectedImage=item.path;return false;}
@@ -5050,7 +4376,7 @@ static bool runFileBrowser(std::string *selectedImage=nullptr,const std::string 
       std::vector<FootItem> hints{{"A","Select"}};
       if(!imageMode&&entry)hints.push_back({"X","Actions"});
       if(!imageMode&&!current.empty()&&!g_fileClipboard.path.empty())hints.push_back({"Y","Paste"});
-      if(current.empty()&&!item.storageId.empty())hints.push_back({"+","Safely eject"});
+      if(Vita3KLauncher::Storage::CanEjectUsb&&current.empty()&&!item.storageId.empty())hints.push_back({"+","Safely eject"});
       hints.push_back({"B","Back"});
       drawPageHints(hints);
       drawFadeIn();presentUi();waitForNextFrame();
@@ -5136,11 +4462,7 @@ static void launcherSettingsScreen() {
       } else if(input.kind==RowInput::Button&&input.value==BTN_X){
         if(onOption) showOptionHelp("Launcher",S_launcher[sel],"Launcher setting");
         else showHelpCard("Launcher","Check for Updates","Launcher updates",
-#ifdef __SWITCH2__
-          "Checks NaGaa95/Vita3K-nx releases, displays their notes, verifies the exact Vita3K-NX2.nro asset (the Switch 2 build), and replaces this launcher transactionally.",nullptr,"Launcher action");
-#else
-          "Checks NaGaa95/Vita3K-nx releases, displays their notes, verifies the exact Vita3K.nro asset, and replaces this launcher transactionally.",nullptr,"Launcher action");
-#endif
+          "Checks the Vita3K-nx releases on GitHub, shows their notes, and replaces this launcher once the download is verified.",nullptr,"Launcher action");
       } else if(input.kind==RowInput::Button&&input.value==BTN_Y&&onOption&&resetOption(S_launcher[sel])){
         applyChange();
         toastStatic("Setting reset to default");
@@ -5156,9 +4478,6 @@ static void launcherSettingsScreen() {
   storeSave(g_global,LAUNCHER_INI);
 }
 
-// Optional modules fetched from GitHub. Not firmware and not shipped with the
-// launcher: a title that wants one simply fails without it, so what each row
-// reports is whether the file is on the card, not whether a download ever ran.
 static void homebrewModulesScreen(){
   static int sel=0;
   const int rowCount=modules_count();
@@ -5166,18 +4485,18 @@ static void homebrewModulesScreen(){
 
   auto installRow=[&](){
     const ModuleEntry &entry=modules_entry(sel);
-    std::atomic_bool cancel{false};
-    drawStatus(uiText("Contacting GitHub"),entry.repo);drawLauncherMark();presentUi();
     std::string error;
-    const int result=modules_install(sel,&cancel,error);
+    int result=MODULE_CANCELLED;
+    runCancellableTask("Contacting GitHub",entry.repo,[&](const std::atomic_bool &cancel){ result=modules_install(sel,&cancel,error); });
     modules_refresh();
+    if(result==MODULE_CANCELLED) return;
     if(result==MODULE_OK)
       toast((std::string(entry.name)+": "+uiText("Installed")).c_str());
     else if(result==MODULE_UP_TO_DATE)
       toast((std::string(entry.name)+": "+uiText("Up to date")).c_str());
     else
       modalMessage(modules_error_text(result),
-        {error.empty()?uiText("The module could not be installed."):error});
+        {uiText(error.empty()?"The module could not be installed.":error.c_str())});
   };
 
   const SettingsPage open;
@@ -5187,8 +4506,6 @@ static void homebrewModulesScreen(){
     item.label=modules_entry(index).name;
     item.icon=ui::Icon::Wrench;
     item.value=uiText(modules_installed(index)?"Installed":"Not installed");
-    // Green only ever means the file is on the card, so a failed install can
-    // never read as a successful one.
     if(modules_installed(index)){
       if(tag&&*tag) item.value+=std::string(" ")+tag;
       item.valueColor=ui::GOOD;
@@ -5221,8 +4538,8 @@ static void homebrewModulesScreen(){
 
 static void libraryStorageScreen(){
   static int sel=0;
-  constexpr int rowCount=7;
-  static const char *labels[rowCount]={"File manager","Firmware setup","SMB network shares","Download covers","Compatibility database","Homebrew modules","Library filters"};
+  constexpr int rowCount=8;
+  static const char *labels[rowCount]={"File manager","PS Vita firmware","SMB network shares","Download covers","Compatibility database","Homebrew modules","Library filters","First steps"};
   // These ask the SD card, so only when the page opens and after something was done.
   bool firmware=false;
   int installedModules=0;
@@ -5235,7 +4552,7 @@ static void libraryStorageScreen(){
   refresh();
   const SettingsPage open;
   const auto row=[&](int index){
-    static const ui::Icon icons[rowCount]={ui::Icon::File,ui::Icon::System,ui::Icon::Network,ui::Icon::Image,ui::Icon::Check,ui::Icon::Wrench,ui::Icon::Grid};
+    static const ui::Icon icons[rowCount]={ui::Icon::File,ui::Icon::System,ui::Icon::Network,ui::Icon::Image,ui::Icon::Check,ui::Icon::Wrench,ui::Icon::Grid,ui::Icon::Star};
     ui::Row item;
     item.label=tr(labels[index]);
     item.icon=icons[index];
@@ -5270,7 +4587,8 @@ static void libraryStorageScreen(){
     else if(sel==3)downloadAllCovers();
     else if(sel==4)downloadCompatibilityDatabase();
     else if(sel==5)homebrewModulesScreen();
-    else libraryFilterMenu(list.RowRect(sel));
+    else if(sel==6)libraryFilterMenu(list.RowRect(sel));
+    else setupScreen();
   };
   for(;;){
     if(!beginUiFrame()||railLeaving())return;
@@ -5285,12 +4603,13 @@ static void libraryStorageScreen(){
       } else if(input.kind==RowInput::Button&&input.value==BTN_X){
         static const char *descriptions[rowCount]={
           "Browse every file and folder on SD, USB, and SMB. Copy, move, rename, pin folders, and install Vita PKGs, licenses, or PUP firmware from a selected file's Actions menu.",
-          "Download official Vita firmware, inspect staged PUP files, or start the Vita3K firmware installer.",
+          "Downloads and installs the official PS Vita firmware, or installs it from your own PUP files.",
           "Add, edit, connect, disconnect, and remove reusable SMB network locations for the file manager.",
           "Downloads missing covers and background artwork from SteamGridDB. Existing local artwork is preserved.",
           "Downloads the Vita3K compatibility database, which colours a small dot on each cover with that game's reported playability. The emulator reads the same file.",
           "Installs the optional modules some titles and homebrew ports expect to already be present: the SceShaccCg shader compiler, and the kubridge and FdFix plugins. Each is fetched from its own latest GitHub release.",
-          "Search the library or open a collection. Favorites and recently played games have their own library tabs."};
+          "Search the library or open a collection. Favorites and recently played games have their own library tabs.",
+          "What a new installation needs: the firmware, games, and optional downloads."};
         showHelpCard("Library & storage",labels[sel],"Storage category",descriptions[sel],nullptr,"Launcher tools");
       }
     }
@@ -5314,15 +4633,7 @@ static const char *settingsCategoryDescription(int screen){
   }
 }
 
-// ---------------------------------------------------------------------------
-// Vita users
-//
-// One directory per user under ux0/user/<ID>, each holding a user.xml the
-// emulator parses in app::load_users. A user owns its savedata and its trophy
-// tree, so switching users switches saves. The launcher owns the choice and
-// emits it as config.yml's user-id, because it rewrites that file on every
-// launch and would otherwise clobber whatever the emulator picked.
-// ---------------------------------------------------------------------------
+// Vita users have their own save data and trophies in ux0/user/<ID>. The chosen one goes into config.yml.
 
 struct VitaUser { std::string id, name; };
 
@@ -5330,38 +4641,28 @@ static std::string userDirectory(const std::string &id){
   return std::string(USER_DIR) + "/" + id;
 }
 
-
-
 static std::vector<VitaUser> loadVitaUsers(){
   std::vector<VitaUser> users;
-  DIR *dir=opendir(USER_DIR);
-  if(!dir) return users;
-  while(dirent *entry=readdir(dir)){
-    const std::string name=entry->d_name;
-    if(name.empty()||name=="."||name=="..") continue;
-    const std::string path=userDirectory(name);
-    struct stat info{};
-    if(stat(path.c_str(),&info)!=0||!S_ISDIR(info.st_mode)) continue;
-
+  std::vector<FolderEntry> entries;
+  ListFolder(USER_DIR,entries);
+  for(const FolderEntry &entry:entries){
+    if(!entry.folder) continue;
+    const std::string &name=entry.name,path=userDirectory(name);
     tinyxml2::XMLDocument doc;
     if(doc.LoadFile((path+"/user.xml").c_str())!=tinyxml2::XML_SUCCESS) continue;
     const tinyxml2::XMLElement *root=doc.FirstChildElement("user");
     if(!root) continue;
 
     VitaUser user;
-    // The directory name is the identity, not the id attribute: every path here
-    // is built from it, and saveVitaUser keeps the attribute in step.
     user.id=name;
     const char *label=root->Attribute("name");
     user.name=(label&&*label)?label:user.id;
     users.push_back(std::move(user));
   }
-  closedir(dir);
   std::sort(users.begin(),users.end(),[](const VitaUser &a,const VitaUser &b){return a.id<b.id;});
   return users;
 }
 
-// Matches app::next_free_id: the lowest unused two-digit id.
 static std::string nextFreeUserId(const std::vector<VitaUser> &users){
   for(int candidate=0;candidate<100;candidate++){
     char id[4]; snprintf(id,sizeof(id),"%02d",candidate);
@@ -5372,7 +4673,7 @@ static std::string nextFreeUserId(const std::vector<VitaUser> &users){
   return {};
 }
 
-// Rewrites only the name, so a theme or background the emulator stored survives.
+// (the emulator's own data in the file stays)
 static bool saveVitaUser(const std::string &id,const std::string &name){
   const std::string path=userDirectory(id);
   if(!ensureDirectory(USER_DIR)||!ensureDirectory(path.c_str())) return false;
@@ -5418,6 +4719,19 @@ static void setCurrentUserId(const std::string &id){
 
 // SceNpManager rejects names longer than this, which breaks trophy-using titles.
 static constexpr size_t kUserNameMax=16;
+
+// Deletes folders on the SD card. True when nothing is left of them.
+static bool deleteFolders(const std::string &detail,const std::vector<std::string> &folders){
+  bool gone=true;
+  runBusyTask("Deleting...",detail,[&]{
+    for(const std::string &folder:folders){
+      struct stat info{};
+      if(stat(folder.c_str(),&info)==0) gone&=R_SUCCEEDED(fsdevDeleteDirectoryRecursively(folder.c_str()));
+    }
+  });
+  if(!gone) modalMessageStatic("Delete failed",{"Some files could not be removed."});
+  return gone;
+}
 
 // What can be done with a user.
 static void userPage(const VitaUser &user){
@@ -5465,10 +4779,9 @@ static void userPage(const VitaUser &user){
                  {user.name+" ("+user.id+")","",
                   uiText("All of this user's save data and trophies are deleted."),
                   uiText("Installed games and their files are not touched.")},"Delete")){
-        rmrf(userDirectory(user.id));
-        fsdevCommitDevice("sdmc");
+        const bool gone=deleteFolders(user.name,{userDirectory(user.id)});
         if(user.id==currentUserId()) setCurrentUserId("");
-        toastStatic("User deleted");
+        if(gone) toastStatic("User deleted");
       } else continue;
       return;
     }
@@ -5481,7 +4794,6 @@ static void userPage(const VitaUser &user){
 static void usersScreen(){
   std::vector<VitaUser> users=loadVitaUsers();
   std::string active=currentUserId();
-  // A user deleted outside the launcher must not stay selected.
   if(!active.empty()&&std::none_of(users.begin(),users.end(),
        [&](const VitaUser &user){return user.id==active;})){
     active.clear();
@@ -5604,7 +4916,7 @@ static void drawToastOverlay(){
 static void toast(const char *msg) {
   g_toastMessage=msg?msg:"";
   g_toastUntil=SDL_GetTicks()+1800;
-  SDL_Event wake{};wake.type=USB_STATUS_EVENT;SDL_PushEvent(&wake);
+  wakeUi();
 }
 static void toastStatic(const char *msg){
   const std::string_view shown=LauncherLocalization::Translate(msg?msg:"");
@@ -5747,7 +5059,7 @@ static bool confirmBoxStatic(const char *title,std::initializer_list<const char*
 
 #ifndef __SWITCH2__
 static void vistaOffer(){
-  SDL_Texture *logo=IMG_LoadTexture(g_ren,"romfs:/vista.png");
+  SDL_Texture *logo=takeTexture(ui::LoadPicture("romfs:/vista.png"));
   constexpr float inset=28,logoSize=120,buttonHeight=56,textX=inset+logoSize+24;
   const float width=ui::PopupWidth(780),bodyWidth=width-textX-inset,buttonWidth=(width-inset*2-12)/2;
   const std::string body=uiText("Vista runs Vita games natively instead of translating their code, so they run faster.")+"\n\n"+
@@ -5761,6 +5073,7 @@ static void vistaOffer(){
   LauncherTransfer transfer;
   std::atomic_bool done{false};
   std::thread worker;
+  std::optional<StayAwake> awake;
   std::string error;
   bool downloading=false,ok=false,choice=true;
   for(;;){
@@ -5788,6 +5101,7 @@ static void vistaOffer(){
     }
     if(start){
       downloading=true;
+      awake.emplace();
       worker=std::thread([&]{ok=LauncherUpdate_DownloadVista(transfer,error);done=true;});
     }
     if(close){
@@ -5810,7 +5124,7 @@ static void vistaOffer(){
       const std::uint64_t got=transfer.downloaded,total=transfer.total;
       char amount[64]{};
       if(total&&!transfer.cancel) snprintf(amount,sizeof(amount),"  %.1f / %.1f MB",got/1048576.0,total/1048576.0);
-      ui::Line({x,y+48,bodyWidth,30},uiText(transfer.cancel?"Cancelling...":total?"Downloading Vista":"Connecting...")+amount,20,ui::SOFT);
+      ui::Line({x,y+48,bodyWidth,30},uiText(transfer.cancel?"Cancelling...":transfer.reconnecting?"The connection dropped. Trying again...":total?"Downloading Vista":"Connecting...")+amount,20,ui::SOFT);
       ui::Progress({x,y+94,bodyWidth,12},total?(double)got/total:0.0);
       ui::Button(cancel,tr("Cancel"),true);
       drawFooterHints({{"B","Cancel"}});
@@ -5835,13 +5149,18 @@ static std::string installedReleaseTag(){
   return stored;
 }
 
+static int updatePercent(const LauncherUpdateSnapshot &snapshot) {
+  const uint64_t total=snapshot.release.assetSize;
+  return total?(int)std::min<uint64_t>(100,snapshot.downloaded*100/total):0;
+}
+
 static std::string launcherUpdateStatusText(){
   LauncherUpdateSnapshot snapshot=LauncherUpdate_GetSnapshot();
   switch(snapshot.state){
     case LauncherUpdateState::Checking:return uiText("Checking...");
     case LauncherUpdateState::UpdateAvailable:return uiText("Update available:")+" "+snapshot.release.tag;
     case LauncherUpdateState::UpToDate:return uiText("Up to date");
-    case LauncherUpdateState::Downloading:return uiText("Downloading...");
+    case LauncherUpdateState::Downloading:return uiText("Downloading...")+" "+std::to_string(updatePercent(snapshot))+"%";
     case LauncherUpdateState::ReadyToInstall:return uiText("Ready to install");
     case LauncherUpdateState::Installing:return uiText("Installing...");
     case LauncherUpdateState::Installed:return uiText("Installed");
@@ -5870,12 +5189,15 @@ static void runUpdateScreen(){
     LauncherUpdate_StartCheck(installedReleaseTag());
   const SettingsPage open;
   int scroll=0;
+  std::optional<StayAwake> awake;
   beginScreenFx();
   for(;;){
     if(!beginUiFrame())return;
     LauncherUpdateSnapshot snapshot=LauncherUpdate_GetSnapshot();
     const SDL_FRect panel=pagePanel();
     const bool downloading=snapshot.state==LauncherUpdateState::Downloading;
+    if(!downloading) awake.reset();
+    else if(!awake) awake.emplace();
     const float bodyX=panel.x+30,bodyY=panel.y+112,bodyWidth=panel.w-60,lineHeight=ui::LineHeight(18);
     const int visibleLines=(int)((panel.y+panel.h-(downloading?84:24)-bodyY)/lineHeight);
     const auto notes=snapshot.release.notes.empty()?std::vector<std::string>{}:
@@ -5926,7 +5248,8 @@ static void runUpdateScreen(){
         if(LauncherLocalization::CurrentLanguage()=="ko") detail+="  ※ 설치하면 원본(영어판)으로 바뀝니다";
         break;
       case LauncherUpdateState::UpToDate:status=uiText("You are up to date");break;
-      case LauncherUpdateState::Downloading:status=uiText("Downloading...");detail=snapshot.release.assetName;break;
+      case LauncherUpdateState::Downloading:
+        status=uiText(snapshot.reconnecting?"The connection dropped. Trying again...":"Downloading...");detail=snapshot.release.assetName;break;
       case LauncherUpdateState::ReadyToInstall:status=uiText("Download verified");break;
       case LauncherUpdateState::Installing:status=uiText("Installing...");break;
       case LauncherUpdateState::Installed:status=uiText("Update installed");break;
@@ -5946,12 +5269,12 @@ static void runUpdateScreen(){
       }
     }
     if(snapshot.state==LauncherUpdateState::Downloading){
-      const std::uint64_t total=snapshot.total?snapshot.total:snapshot.release.assetSize;
+      const std::uint64_t total=snapshot.release.assetSize;
       const float barY=panel.y+panel.h-34;
       ui::Progress({bodyX,barY,bodyWidth,12},total?(double)snapshot.downloaded/total:0.0);
       char progress[96];
       snprintf(progress,sizeof(progress),"%d%%  -  %.1f / %.1f MiB",
-        total?(int)std::min<std::uint64_t>(100,snapshot.downloaded*100/total):0,snapshot.downloaded/1048576.0,total/1048576.0);
+        updatePercent(snapshot),snapshot.downloaded/1048576.0,total/1048576.0);
       ui::Line({bodyX,barY-36,bodyWidth,28},progress,18,ui::SOFT,0);
     }
     const bool busy=snapshot.state==LauncherUpdateState::Checking||snapshot.state==LauncherUpdateState::Downloading;
@@ -5990,24 +5313,6 @@ static const char *gridDbErrorText(int result) {
   if(result==GRIDDB_NO_NET) return "Could not connect to SteamGridDB.";
   if(result==GRIDDB_NOT_FOUND) return "No matching artwork was found.";
   return "SteamGridDB returned an unexpected error.";
-}
-
-static bool runCancellableNetworkTask(const char *title,const std::string &detail,
-                                      const std::function<void(const std::atomic_bool&)> &task){
-  std::atomic_bool cancel{false},complete{false};
-  std::thread worker([&]{task(cancel);complete.store(true,std::memory_order_release);
-    SDL_Event wake{};wake.type=USB_STATUS_EVENT;SDL_PushEvent(&wake);});
-  beginScreenFx();
-  while(!complete.load(std::memory_order_acquire)){
-    if(!beginUiFrame()){cancel.store(true,std::memory_order_release);break;}
-    SDL_Event event;while(pollUiEvent(event)){pumpStick(event);int x=0,y=0;touchFeed(event,&x,&y);
-      if(event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CANCEL)cancel.store(true,std::memory_order_release);}
-    drawStatus(uiText(title),uiText(cancel.load(std::memory_order_acquire)?"Cancelling...":detail.c_str()));
-    if(!cancel.load(std::memory_order_acquire))drawFooterHints({{"B","Cancel"}});
-    drawFadeIn();presentUi();waitForNextFrame();
-  }
-  if(worker.joinable())worker.join();
-  return !cancel.load(std::memory_order_acquire);
 }
 
 // A picture beside a page's content, or above it on an upright page.
@@ -6060,9 +5365,9 @@ static int chooseCoverArtwork(const std::vector<GridDbArtwork> &artworks,const c
     releasePreview(); previewFailed=false;
     const std::string &url=artworks[index].thumbnailUrl.empty()?artworks[index].url:artworks[index].thumbnailUrl;
     int result=GRIDDB_CANCELLED;
-    runCancellableNetworkTask("Loading artwork preview",gameName?gameName:"",
+    runCancellableTask("Loading artwork preview",gameName?gameName:"",
       [&](const std::atomic_bool &cancel){ result=griddb_download_image(url,temporary,&cancel); });
-    if(result==GRIDDB_OK) preview=loadScaledTexture(temporary,(int)previewPanel.w-40,(int)previewPanel.h-40,true);
+    if(result==GRIDDB_OK) preview=loadFittedTexture(temporary,(int)previewPanel.w-40,(int)previewPanel.h-40);
     previewFailed=preview==nullptr; remove(temporary.c_str());
   };
   mkdir(COVERS_DIR,0777);
@@ -6109,7 +5414,7 @@ static void downloadCover(Game &g,const SDL_FRect &row) {
   for(;;){
     std::vector<GridDbGameResult> matches;
     int searchResult=GRIDDB_CANCELLED;
-    if(!runCancellableNetworkTask("Download cover",uiText("Searching SteamGridDB..."),
+    if(!runCancellableTask("Download cover","Searching SteamGridDB...",
        [&](const std::atomic_bool &cancel){ searchResult=griddb_search_games(key,query,matches,&cancel); })) return;
     if(searchResult==GRIDDB_NO_KEY){
       if(!promptAndSaveSteamGridDbKey("SteamGridDB API key rejected",false)) return;
@@ -6140,13 +5445,13 @@ static void downloadCover(Game &g,const SDL_FRect &row) {
 
   std::vector<GridDbArtwork> artworks;
   int result=GRIDDB_CANCELLED;
-  if(!runCancellableNetworkTask("Download cover",uiText("Loading available artwork..."),
+  if(!runCancellableTask("Download cover","Loading available artwork...",
      [&](const std::atomic_bool &cancel){ result=griddb_fetch_artworks(key,selectedGame.id,artworks,&cancel); })) return;
   if(result!=GRIDDB_OK){ modalMessage("Artwork search failed",{uiText(gridDbErrorText(result))}); return; }
   int artworkIndex=chooseCoverArtwork(artworks,selectedGame.name.c_str());
   if(artworkIndex<0) return;
 
-  const bool continueArtwork=runCancellableNetworkTask("Download cover","Downloading selected cover...",
+  const bool continueArtwork=runCancellableTask("Download cover","Downloading selected cover...",
      [&](const std::atomic_bool &cancel){ result=griddb_download_image(artworks[artworkIndex].url,coverPath(g),&cancel); });
   if(result!=GRIDDB_OK){ if(continueArtwork) toastStatic("Cover download failed"); return; }
   reloadCover(g);
@@ -6155,7 +5460,7 @@ static void downloadCover(Game &g,const SDL_FRect &row) {
   storeSave(g_global,LAUNCHER_INI);
   if(!continueArtwork) return;
   std::vector<GridDbArtwork> backgrounds;
-  if(!runCancellableNetworkTask("Loading background artwork",selectedGame.name.c_str(),
+  if(!runCancellableTask("Loading background artwork",selectedGame.name.c_str(),
      [&](const std::atomic_bool &cancel){ result=griddb_fetch_backgrounds(key,selectedGame.id,backgrounds,&cancel); })) return;
   if(result==GRIDDB_NOT_FOUND){
     storeSet(g_global,artworkKey(g,"BackgroundMissing").c_str(),"true");
@@ -6167,7 +5472,7 @@ static void downloadCover(Game &g,const SDL_FRect &row) {
   }
   const int backgroundIndex=chooseCoverArtwork(backgrounds,selectedGame.name.c_str(),true);
   if(backgroundIndex<0){ toastStatic("Cover downloaded"); return; }
-  runCancellableNetworkTask("Downloading selected background",selectedGame.name.c_str(),
+  runCancellableTask("Downloading selected background",selectedGame.name.c_str(),
      [&](const std::atomic_bool &cancel){ result=griddb_download_image(backgrounds[backgroundIndex].url,backgroundPath(g),&cancel); });
   if(result==GRIDDB_OK){ reloadBackground(g); toastStatic("Cover and background downloaded"); }
   else if(result!=GRIDDB_CANCELLED)
@@ -6178,7 +5483,7 @@ static void importCoverFromFile(Game &g){
   const std::string selected=browseCoverImage(parentFolder(g.path));if(selected.empty())return;
   mkdir(COVERS_DIR,0777);const std::string destination=coverPath(g),temporary=destination+".tmp";
   bool imported=false;std::string reason,detail;
-  if(!runCancellableNetworkTask("Importing local cover",fileNameOf(selected),[&](const std::atomic_bool &cancel){
+  if(!runCancellableTask("Importing local cover",fileNameOf(selected),[&](const std::atomic_bool &cancel){
     const auto fail=[&](const char *message,const char *technical=nullptr){reason=message;if(technical)detail=technical;remove(temporary.c_str());};
     struct stat info{};if(cancel.load())return;
     if(stat(selected.c_str(),&info)!=0||!S_ISREG(info.st_mode)){fail("The selected cover file is unavailable.",strerror(errno));return;}
@@ -6254,14 +5559,12 @@ static void coverSettings(Game &g){
     drawFadeIn();presentUi();waitForNextFrame();
   }
 }
-// Fetches the Vita3K compatibility database into CACHE_DIR. The emulator reads
-// the very same file at boot (switch_bootstrap.cpp calls compat::load_from_disk
-// on its cache path), so one download serves both processes.
+// (the emulator reads the same file)
 static void downloadCompatibilityDatabase(){
   if(!g_networkReady){toastStatic("No network connection is available");return;}
   int result=COMPATDB_NO_NET;
-  if(!runCancellableNetworkTask("Compatibility database",
-        uiText("Checking Vita3K for a newer compatibility database"),
+  if(!runCancellableTask("Compatibility database",
+        "Checking Vita3K for a newer compatibility database",
         [&](const std::atomic_bool &cancel){result=compatdb_update(CACHE_DIR,&cancel);}))
     return;
   switch(result){
@@ -6298,46 +5601,42 @@ static void downloadAllCovers() {
                         strtol(storeGet(g_global,artworkKey(game,"GameId").c_str(),"0"),nullptr,10)});
   }
   if(pending.empty()){ toastStatic("All artwork already downloaded"); return; }
-  std::atomic_int ok{0},fail{0};
+  int ok=0,fail=0,result=GRIDDB_OK;
   std::vector<ArtworkResult> downloaded;
-  const std::string detail=uiFormat("%d games queued",(int)pending.size());
-  std::atomic_int lastResult{GRIDDB_OK};
-  const bool finished=runCancellableNetworkTask("Downloading artwork",detail.c_str(),[&](const std::atomic_bool &taskCancel){
-    for(const auto &job:pending){
-      if(taskCancel.load(std::memory_order_acquire)) break;
+  std::atomic_size_t current{0};
+  const bool finished=runCancellableTask("Downloading artwork",{},[&](const std::atomic_bool &cancel){
+    for(size_t index=0;index<pending.size()&&!cancel&&result!=GRIDDB_NO_KEY&&result!=GRIDDB_NO_NET;index++){
+      const CoverJob &job=pending[index];
+      current=index;
       ArtworkResult saved;saved.gameKey=job.gameKey;saved.id=job.id;
-      int result=GRIDDB_OK;
+      result=GRIDDB_OK;
       if(saved.id<=0){
         std::vector<GridDbGameResult> matches;
-        result=griddb_search_games(key,job.title,matches,&taskCancel);
+        result=griddb_search_games(key,job.title,matches,&cancel);
         if(result==GRIDDB_OK) saved.id=matches.front().id;
       }
       if(result!=GRIDDB_OK){
-        lastResult=result;
-        if(result!=GRIDDB_CANCELLED) fail.fetch_add(1,std::memory_order_relaxed);
-        if(result==GRIDDB_NO_KEY) break;
+        if(result!=GRIDDB_CANCELLED) fail++;
         continue;
       }
       bool failed=false;
       if(!job.cover.empty()){
         std::vector<GridDbArtwork> artworks;
-        result=griddb_fetch_artworks(key,saved.id,artworks,&taskCancel);
-        if(result==GRIDDB_OK) result=griddb_download_image(artworks.front().url,job.cover,&taskCancel);
+        result=griddb_fetch_artworks(key,saved.id,artworks,&cancel);
+        if(result==GRIDDB_OK) result=griddb_download_image(artworks.front().url,job.cover,&cancel);
         saved.cover=result==GRIDDB_OK;
         failed=result!=GRIDDB_OK&&result!=GRIDDB_CANCELLED;
       }
-      if(!job.background.empty()&&!taskCancel.load(std::memory_order_acquire)){
-        result=griddb_fetch_background(key,saved.id,job.background,&taskCancel);
+      if(!job.background.empty()&&!cancel){
+        result=griddb_fetch_background(key,saved.id,job.background,&cancel);
         saved.background=result==GRIDDB_OK;saved.backgroundMissing=result==GRIDDB_NOT_FOUND;
         failed|=result!=GRIDDB_OK&&result!=GRIDDB_NOT_FOUND&&result!=GRIDDB_CANCELLED;
       }
-      if(saved.cover||saved.background) ok.fetch_add(1,std::memory_order_relaxed);
-      if(failed) fail.fetch_add(1,std::memory_order_relaxed);
+      if(saved.cover||saved.background) ok++;
+      if(failed) fail++;
       downloaded.emplace_back(std::move(saved));
-      lastResult=result;
-      if(result==GRIDDB_NO_KEY) break;
     }
-  });
+  },[&]{ return std::to_string(current+1)+" / "+std::to_string(pending.size())+"  -  "+pending[current].title; });
   for(const auto &saved:downloaded) if(Game *game=findGameByKey(saved.gameKey)){
     storeSet(g_global,artworkKey(*game,"GameId").c_str(),std::to_string(saved.id).c_str());
     if(saved.background||saved.backgroundMissing)
@@ -6346,31 +5645,44 @@ static void downloadAllCovers() {
     if(saved.background) reloadBackground(*game);
   }
   storeSave(g_global,LAUNCHER_INI);
-  if(lastResult.load()==GRIDDB_NO_KEY)
-    modalMessageStatic("SteamGridDB API key rejected",{"Update the saved API key in Launcher settings."});
-  char message[128]; snprintf(message,sizeof(message),tr("Artwork: %d updated, %d failed%s"),ok.load(),fail.load(),finished?"":tr(" (cancelled)"));
+  if(result==GRIDDB_NO_KEY||result==GRIDDB_NO_NET){
+    modalMessage("Artwork search failed",{uiText(gridDbErrorText(result))});
+    return;
+  }
+  char message[128]; snprintf(message,sizeof(message),tr("Artwork: %d updated, %d failed%s"),ok,fail,finished?"":tr(" (cancelled)"));
   toast(message);
 }
 
-
-// Pick an image for the forwarder icon: the game's Vita icon, its cover, or SteamGridDB icons.
+#ifndef __SWITCH2__
+// For a shortcut's icon: the game's own, its cover, or one from SteamGridDB.
 static bool pickIcon(Game &g, char *outPath, size_t outSize) {
   std::string base = std::string(DATA_DIR) + "/forwarders", tmp = base + "/iconpick";
   mkdir(base.c_str(),0777); mkdir(tmp.c_str(),0777);
-  if(DIR*d=opendir(tmp.c_str())){ struct dirent*e; while((e=readdir(d))) if(e->d_name[0]!='.') remove((tmp+"/"+std::string(e->d_name)).c_str()); closedir(d); }
-  std::vector<std::string> paths; struct stat st;
-  if(!g.iconPath.empty() && stat(g.iconPath.c_str(),&st)==0) paths.push_back(g.iconPath);
-  { std::string cp=coverPath(g); if(stat(cp.c_str(),&st)==0) paths.push_back(cp); }
-  std::string key = storeGet(g_global,"Wrapper/SteamGridDBKey","");
+  std::vector<FolderEntry> previous;
+  ListFolder(tmp,previous);
+  for(const FolderEntry &entry:previous) remove((tmp+"/"+entry.name).c_str());
+  std::vector<std::string> paths;
+  for(const std::string &path:{g.iconPath,coverPath(g)}) if(regularFileExists(path)) paths.push_back(path);
+  const std::string key=steamGridDbKey();
   if(!key.empty()){
-    int nf=0;
-    runCancellableNetworkTask("Choose an icon",uiFormat("Fetching icons for %s",g.title.c_str()),
-      [&](const std::atomic_bool &cancel){nf=griddb_fetch_icons(key,g.title,tmp,14,&cancel);});
-    for(int i=0;i<nf;i++){ char p[300]; snprintf(p,sizeof(p),"%s/gicon_%d.png",tmp.c_str(),i); paths.push_back(p); }
+    int result=GRIDDB_OK;
+    long id=strtol(storeGet(g_global,artworkKey(g,"GameId").c_str(),"0"),nullptr,10);
+    std::vector<std::string> icons;
+    const bool finished=runCancellableTask("Choose an icon","Fetching icons from SteamGridDB...",[&](const std::atomic_bool &cancel){
+      if(id<=0){
+        std::vector<GridDbGameResult> matches;
+        result=griddb_search_games(key,g.title,matches,&cancel);
+        if(result==GRIDDB_OK) id=matches.front().id;
+      }
+      if(result==GRIDDB_OK) result=griddb_fetch_icons(key,id,tmp,14,icons,&cancel);
+    });
+    paths.insert(paths.end(),icons.begin(),icons.end());
+    if(finished&&result!=GRIDDB_OK&&result!=GRIDDB_NOT_FOUND) toastStatic(gridDbErrorText(result));
   }
   if(paths.empty()){ toastStatic("No icon found - add a SteamGridDB key or download a cover first"); return false; }
-  int n=(int)paths.size(); std::vector<SDL_Texture*> tex(n,nullptr);
-  for(int i=0;i<n;i++) tex[i]=IMG_LoadTexture(g_ren,paths[i].c_str());
+  const int n=(int)paths.size();
+  std::vector<SDL_Texture*> tex(n,nullptr);
+  for(int i=0;i<n;i++) tex[i]=takeTexture(ui::HomeMenuIcon(paths[i]));
   const int cols=std::max(1,std::min(n,g_launcherPortrait?3:5)),rows=(n+cols-1)/cols;
   const SDL_FRect area{ui::Margin(),ui::TOP+8,SW-ui::Margin()*2,pageBottom()-ui::TOP-8};
   const float gap=24,cell=std::max(72.f,std::min({200.f,(area.w-(cols-1)*gap)/cols,(area.h-(rows-1)*gap)/rows}));
@@ -6413,28 +5725,14 @@ static bool pickIcon(Game &g, char *outPath, size_t outSize) {
   return false;
 }
 
-// Create + auto-install a HOME shortcut. Single window: icon on the left (A opens the picker),
-// name on the right (auto-filled, A edits), and a Create button. Author and
-// version are preserved from the launcher's bundled NACP.
 static void forwarderWizard(Game &g) {
-#ifdef __SWITCH2__
-  // Installing a forwarder needs ns, ncm and spl, which kaiHEN does not provide (forwarder.cpp).
-  modalMessage("Shortcut unavailable", { g.title, "", uiText("HOME menu shortcuts are not available on the Switch 2.") });
-  return;
-#endif
   char name[256]; snprintf(name,sizeof(name),"%s",g.title.c_str());
   char icon[300]={0};
-  // Same candidates and the same rule the library grid uses: take the first
-  // image that actually decodes, not merely the first that exists. A cover that
-  // is present but unreadable would otherwise reach the icon converter.
-  for(const std::string &candidate:coverCandidatePaths(g)){
-    if(SDL_Surface *probe=IMG_Load(candidate.c_str())){
-      SDL_FreeSurface(probe);
-      snprintf(icon,sizeof(icon),"%s",candidate.c_str());
-      break;
-    }
+  SDL_Texture *iconTex=nullptr;
+  for(const std::string &candidate:coverCandidatePaths(g)) if((iconTex=takeTexture(ui::HomeMenuIcon(candidate)))){
+    snprintf(icon,sizeof(icon),"%s",candidate.c_str());
+    break;
   }
-  SDL_Texture *iconTex = icon[0] ? IMG_LoadTexture(g_ren, icon) : nullptr;
 
   const SDL_FRect iconPanel{ui::Margin(),ui::TOP,g_launcherPortrait?SW-ui::Margin()*2:300,300};
   const SDL_FRect content=contentPanel(iconPanel);
@@ -6457,17 +5755,14 @@ static void forwarderWizard(Game &g) {
   auto edit=[&](const char *hdr, char *buf, size_t sz){ char b[256]; if(promptText(hdr, buf, b, sizeof(b)) && b[0]) snprintf(buf,sz,"%.*s",(int)sz-1,b); };
   auto build=[&](){
     if(!icon[0]){ toastStatic("Pick an icon first"); return; }
-    drawStatus(uiText("Creating HOME shortcut"),g.title);
-    drawLauncherMark();
-    presentUi();
-    appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
-    char err[256]={0}; bool ok=forwarder_create(g.key,name,icon,err,sizeof(err));
-    appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+    char err[256]={0};
+    bool ok=false;
+    runBusyTask("Creating HOME shortcut",g.title,[&]{ ok=forwarder_create(g.key,name,icon,err,sizeof(err)); });
     if(ok){ toastStatic("HOME shortcut installed"); done=true; }
-    else modalMessage("Shortcut failed", { err[0]?err:uiText("Unknown error"), "", uiText("A HOME forwarder needs sigpatches on your CFW.") });
+    else modalMessage("Shortcut failed", { uiText(err[0]?err:"Unknown error"), "", uiText("A HOME forwarder needs sigpatches on your CFW.") });
   };
   auto activate=[&](){
-    if(sel==0){ char p[300]; if(pickIcon(g,p,sizeof(p))){ snprintf(icon,sizeof(icon),"%s",p); if(iconTex)SDL_DestroyTexture(iconTex); iconTex=IMG_LoadTexture(g_ren,icon); } beginScreenFx(); }
+    if(sel==0){ char p[300]; if(pickIcon(g,p,sizeof(p))){ snprintf(icon,sizeof(icon),"%s",p); if(iconTex)SDL_DestroyTexture(iconTex); iconTex=takeTexture(ui::HomeMenuIcon(icon)); } beginScreenFx(); }
     else if(sel==1) edit("Shortcut name", name, sizeof(name));
     else build();
   };
@@ -6500,22 +5795,11 @@ static void forwarderWizard(Game &g) {
   }
   if(iconTex) SDL_DestroyTexture(iconTex);
 }
-
-// Recursively delete a directory tree (a Vita app is a folder under ux0/app).
-static void rmrf(const std::string &path) {
-  if (DIR *d = opendir(path.c_str())) {
-    struct dirent *e;
-    while ((e = readdir(d))) {
-      if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-      std::string c = path + "/" + e->d_name;
-      struct stat st;
-      if (stat(c.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) rmrf(c);
-      else remove(c.c_str());
-    }
-    closedir(d);
-  }
-  rmdir(path.c_str());
+#else
+static void forwarderWizard(Game &game) {
+  modalMessage("Shortcut unavailable",{game.title,"",uiText("HOME menu shortcuts are not available on the Switch 2.")});
 }
+#endif
 
 // The picture of a game's card: its background, or else its cover out of focus.
 static ui::Card gameCard(Game &game){
@@ -6625,9 +5909,41 @@ static void drawGameMenu(Game &game,int selection){
     else ui::DrawPill(rects[index],items[index].tile,selection==index);
   }
 }
+static std::vector<std::string> cacheFolders(const Game &game){
+  std::vector<std::string> folders;
+  for(const char *folder:{"cache/shaders/",
+#ifdef __SWITCH2__
+                          "cache/shaders-nx2/","cache/shaders-drako3d/",
+#else
+                          "cache/shaders-deko3d/",
+#endif
+                          "cache/shaderlog/","shaderlog/"})
+    folders.push_back(std::string(DATA_DIR)+"/"+folder+game.title_id);
+  return folders;
+}
+
+// The game with its updates, add-ons and caches. Save data and the license stay.
+static bool deleteGame(const Game &game){
+  const std::string ux0="sdmc:/switch/vita3k/vita/ux0/";
+  std::vector<std::string> folders=cacheFolders(game);
+  folders.insert(folders.end(),{game.path,ux0+"patch/"+game.title_id});
+  bool shared=false;   // its add-ons, with another game
+  runBusyTask("Deleting...",game.title,[&]{
+    shared=std::any_of(g_games.begin(),g_games.end(),[&](const Game &other){
+      return other.key!=game.key&&sfoString(other.path+"/sce_sys/param.sfo","INSTALL_DIR_ADDCONT")==game.title_id; });
+  });
+  if(!shared) folders.push_back(ux0+"addcont/"+game.title_id);
+  if(!deleteFolders(game.title,folders)&&regularFileExists(game.path+"/sce_sys/param.sfo")) return false;
+  remove(coverPath(game).c_str());
+  remove(backgroundPath(game).c_str());
+  remove((std::string(GAMECFG_DIR)+"/"+game.key+".ini").c_str());
+  storeRemove(g_titles,game.key.c_str()); storeSave(g_titles,TITLES_INI);
+  storeRemove(g_recent,game.key.c_str()); storeSave(g_recent,RECENT_INI);
+  return true;
+}
+
 static int perGameMenu(Game &g) {
   int sel=0;
-  // load this game's override store
   std::string gp = std::string(GAMECFG_DIR) + "/" + g.key + ".ini";
   storeLoad(g_game, gp.c_str());
   const PageScope page([&]{ drawGameMenu(g,sel); });
@@ -6662,13 +5978,13 @@ static int perGameMenu(Game &g) {
             case GameAction::Launch: return 1;
             case GameAction::Settings:
               g_active=&g_game;
-              runSettingsRoot(g.title.c_str());   // edits only write changed keys into g_game
+              runSettingsRoot(g.title.c_str());
               g_active=&g_global;
-              mkdir(GAMECFG_DIR,0777);
-              storeSave(g_game, gp.c_str());
+              if(g_game.kv.empty()) remove(gp.c_str());
+              else { mkdir(GAMECFG_DIR,0777); storeSave(g_game,gp.c_str()); }
               g.hasCfg = !g_game.kv.empty();
               break;
-            case GameAction::Rename: {                          // software keyboard
+            case GameAction::Rename: {
               char buf[128];
               if(promptText("Rename game", g.title.c_str(), buf, sizeof(buf))){
                 g.title = buf;
@@ -6687,16 +6003,7 @@ static int perGameMenu(Game &g) {
             case GameAction::Shortcut: forwarderWizard(g); break;
             case GameAction::ClearCache:
               if(confirmBox("Clear cache?", { g.title, "", uiText("Deletes compiled shaders and shader logs."), uiText("Save data and game files are not changed.") })){
-                rmrf(std::string(CACHE_DIR)+"/shaders/"+g.title_id);
-#ifdef __SWITCH2__
-                rmrf(std::string(CACHE_DIR)+"/shaders-nx2/"+g.title_id);
-                rmrf(std::string(CACHE_DIR)+"/shaders-drako3d/"+g.title_id);
-#else
-                rmrf(std::string(CACHE_DIR)+"/shaders-deko3d/"+g.title_id);
-#endif
-                rmrf(std::string(CACHE_DIR)+"/shaderlog/"+g.title_id); // compatibility with older layouts
-                rmrf(std::string(DATA_DIR)+"/shaderlog/"+g.title_id);
-                toastStatic("Cache cleared");
+                if(deleteFolders(g.title,cacheFolders(g))) toastStatic("Cache cleared");
               }
               break;
             case GameAction::ClearSettings:
@@ -6705,17 +6012,11 @@ static int perGameMenu(Game &g) {
                 toastStatic("Per-game settings cleared");
               }
               break;
-            case GameAction::Delete:                          // delete the app folder from the SD entirely
-              if(confirmBox("Delete game?", { g.title, "", uiText("This permanently deletes the game from the SD card."),
-                                              uiText("This cannot be undone.") },"Delete")){
-                rmrf(g.path);                         // ux0/app/<TITLEID> tree
-                remove(coverPath(g).c_str());
-                remove(backgroundPath(g).c_str());
-                remove(gp.c_str());                   // its per-game settings
-                storeRemove(g_titles, g.key.c_str()); storeSave(g_titles, TITLES_INI);  // rename entry
-                storeRemove(g_recent, g.key.c_str()); storeSave(g_recent, RECENT_INI);  // play history
+            case GameAction::Delete:
+              if(confirmBox("Delete game?",{g.title,"",uiText("The game, its updates and its add-ons are deleted from the SD card. Save data is kept."),
+                                            uiText("This cannot be undone.")},"Delete")&&deleteGame(g)){
                 toastStatic("Game deleted");
-                return 2;                              // tell the caller to re-scan
+                return 2;
               }
               break;
           }
@@ -6730,10 +6031,6 @@ static int perGameMenu(Game &g) {
   }
 }
 
-
-// cover grid (main screen). Returns the chosen game index, or -1 to quit.
-// ---------------------------------------------------------------------------
-// The grid and touch targets share the same layout.
 static std::string libraryTabLabel(int tab){
   static const char *labels[]={"Recent","All games","Favorites"};
   return tab>=0&&tab<libraryTabCount()?uiText(labels[tab]):std::string{};
@@ -7010,111 +6307,102 @@ static void renderGrid(int selection){
   presentUi();
 }
 
-// ---------------------------------------------------------------------------
-// Self-contained release: the emulator is bundled inside the launcher's RomFS.
-// It is copied lazily when a game or installer is launched so opening the
-// library never waits for a large first-boot extraction.
-// `detail` is a second, smaller line for the thing being worked on (a file name).
-static void drawSetupProgress(int pct, const char *msg, const char *detail, bool cancellable) {
-  drawStatus(msg?msg:"",detail?detail:"",pct/100.0,std::to_string(pct)+"%");
-  if(cancellable) drawFooterHints({{"B","Cancel"}});
-  else drawLauncherMark();
-  presentUi();
-}
-
-// ---------------------------------------------------------------------------
-// Firmware setup: graphical download of the three PS Vita firmware PUPs, then
-// hand off to the emulator installer (Vita3K.nro --install) via g_pendingInstall.
-// ---------------------------------------------------------------------------
-// firmware_download_all() progress hook: repaint the full-screen setup progress
-// as the transfer ticks (drain input so the applet stays responsive). Shows the
-// live speed and downloaded/total size the downloader now reports.
-static void fwProgressCb(int idx, int total, int pct, const char *label,
-                         double mbps, long long dlnow, long long dltotal) {
-  if (!beginUiFrame()) return;
-  SDL_Event e; while (pollUiEvent(e)) { /* discard: keep the queue drained */ }
-  const double dlMB = (double)dlnow / (1024.0 * 1024.0);
-  char msg[160],amount[64];
-  snprintf(msg, sizeof(msg), "%s  (%d/%d)", label, idx, total);
-  if (dltotal > 0) snprintf(amount, sizeof(amount), "%.0f / %.0f MB  -  %.1f MB/s", dlMB, (double)dltotal / (1024.0 * 1024.0), mbps);
-  else snprintf(amount, sizeof(amount), "%.0f MB  -  %.1f MB/s", dlMB, mbps);
-  drawSetupProgress(pct, msg, amount);
-}
-
-// Firmware setup screen: shows install status + three actions -- "Download &
-// install" (fetch the 3 PUPs), the full file manager, and "Install staged
-// files" for PUPs already copied into install/. All end at the same chainload via g_pendingInstall; the
-// actual crypto install runs in the emulator. Reachable from Settings and the
-// first-start prompt; returns when the user backs out or an install starts.
+// The firmware's files: downloaded, or copied from elsewhere. The emulator installs them.
 static void firmwareSetupFlow() {
-  bool installed = firmware_is_installed();
-  int sel = 0;
-  static const char *labels[3]={"Download & install firmware  (~350 MB)","Open file manager for PUP files","Install staged PUP files"};
-  static const ui::Icon icons[3]={ui::Icon::Download,ui::Icon::File,ui::Icon::Check};
+  enum Item { State, Copied, Download, Browse };
+  std::vector<Item> items;
+  std::vector<std::string> missing;
+  bool installed=false;
+  const auto look=[&]{
+    installed=firmware_is_installed();
+    firmware_local_files_present(&missing);
+    items={State};
+    if(missing.size()<std::size(FIRMWARE_PUP_NAMES)) items.push_back(Copied);
+    items.insert(items.end(),{Download,Browse});
+  };
+  look();
+  int sel=1;
   const SettingsPage open;
   const auto row=[&](int index){
     ui::Row item;
-    item.label=tr(labels[index]);
-    item.icon=icons[index];
+    switch(items[index]){
+      case State:
+        item.label=tr("PS Vita firmware");
+        item.value=tr(installed?"Installed":"Not installed");
+        item.valueColor=installed?ui::GOOD:ui::WARNING;
+        break;
+      case Copied:
+        item.label=tr("Install the copied files");
+        item.icon=ui::Icon::Check;
+        item.value=std::to_string(std::size(FIRMWARE_PUP_NAMES)-missing.size())+" / "+std::to_string(std::size(FIRMWARE_PUP_NAMES));
+        break;
+      case Download:
+        item.label=tr("Download and install");
+        item.icon=ui::Icon::Network;
+        item.value="350 MB";
+        break;
+      case Browse:
+        item.label=tr("Install from a file");
+        item.icon=ui::Icon::Folder;
+        item.kind=ui::Row::Opens;
+        break;
+    }
     return item;
   };
   ui::List list;
   const PageScope page([&]{
-    SDL_FRect panel=drawPageFrame(uiText("Firmware setup"));
-    const SDL_FRect status{panel.x,panel.y,panel.w,g_launcherPortrait?188.f:140.f};
-    ui::Round(status,22,ui::TILE);
-    ui::Symbol(installed?ui::Icon::Check:ui::Icon::Info,status.x+52,status.y+48,50,installed?ui::GREEN:ui::ORANGE);
-    const float x=status.x+100,width=status.w-128;
-    ui::Line({x,status.y+20,width,36},uiText("Firmware:")+" "+uiText(installed?"Installed":"Not installed"),25,installed?ui::GREEN:ui::ORANGE,-1,false,true);
-    ui::Wrapped(x,status.y+66,width,tr("The PS Vita firmware provides system fonts, video playback and the on-screen dialogs games rely on."),18,4,ui::SOFT);
-    panel.y+=status.h+18;
-    panel.h-=status.h+18;
-    list.Layout(panel,3,{},g_rail!=nullptr);
+    const SDL_FRect panel=drawPageFrame(uiText("PS Vita firmware"));
+    list.Layout({panel.x,panel.y,panel.w,panel.h-150},(int)items.size(),{{0,""},{1,""}});
     drawRows(list,sel,row);
+    const SDL_FRect &rows=list.PanelRect();
+    ui::Wrapped(rows.x+30,rows.y+rows.h+18,rows.w-60,
+      tr("Games need the PS Vita's system software for fonts, videos and system dialogs. The launcher downloads its three files from Sony's update server, or installs your own PUP files from the SD card, a USB drive or the network."),
+      18,5,ui::SOFT);
   });
   beginScreenFx();
 
-  // Fetch all 3 PUPs, then hand off to the emulator installer. Returns true when
-  // the flow should return to the caller (install pending), false to stay open.
   auto doDownload = [&]() -> bool {
     if(!g_networkReady){
       modalMessageStatic("Network unavailable",{"Firmware download needs an initialized network connection.",
         "Use Library & storage > File manager instead."});return false;
     }
-    appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
-    int rc = firmware_download_all(fwProgressCb);
-    appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
-    if(rc==0){
-      toastStatic("Firmware downloaded - installing...");
-      g_pendingInstall = true;           // main() chainloads Vita3K.nro --install
-      return true;
-    }
-    const char *failure = rc==1?"Could not download the pre-install firmware.":
-      rc==2?"Could not download the system firmware.":
-      rc==3?"Could not download the firmware system data.":"Could not download a firmware file.";
+    FirmwareProgress progress;
+    const char *failure=nullptr;
+    Uint32 measured=SDL_GetTicks();
+    std::uint64_t before=0;
+    double speed=0;
+    runTask([&]{ failure=firmware_download(progress); },&progress.cancel,[&]{
+      static const char *names[]={"pre-install firmware","firmware","firmware system data / font"};
+      const int file=progress.file;
+      const std::uint64_t done=progress.done,total=progress.total;
+      const Uint32 now=SDL_GetTicks();
+      if(now-measured>=1000){
+        speed=done>before?(done-before)/1048.576/(now-measured):0;
+        measured=now;
+        before=done;
+      }
+      char amount[96];
+      snprintf(amount,sizeof(amount),"%.0f / %.0f MB  -  %.1f MB/s",done/1048576.0,total/1048576.0,speed);
+      return TaskView{uiText("Downloading..."),uiText(names[file])+"  ("+std::to_string(file+1)+"/3)",total?(double)done/total:0.0,amount};
+    });
+    if(progress.cancel) return false;
+    if(!failure) return requestInstall({});
     modalMessage("Firmware download failed", {
       uiText(failure),
       "",
       uiText("Make sure the console is online and DNS is reachable."),
       uiText("Try again, or copy the PUP files from SD, USB, or SMB instead.") });
-    installed = firmware_is_installed();
     return false;
   };
   auto doImport = [&]() -> bool {
     const bool ready=runFileManager();
-    installed=firmware_is_installed();
+    look();
+    sel=std::min(sel,(int)items.size()-1);
     beginScreenFx();
     return ready;
   };
-  // Skip the download: verify the 3 PUPs are already in install/, then chainload
-  // the same emulator installer. If any are missing, tell the user what to copy.
   auto doLocal = [&]() -> bool {
-    std::vector<std::string> missing;
-    if(firmware_local_files_present(&missing)){
-      toastStatic("Installing firmware from local files...");
-      g_pendingInstall = true;           // main() chainloads Vita3K.nro --install
-      return true;
-    }
+    if(firmware_local_files_present(&missing)) return requestInstall({});
     std::vector<std::string> lines = {
       uiText("Copy the PS Vita firmware PUP files into:"),
       "sdmc:/switch/vita3k/install/",
@@ -7130,10 +6418,10 @@ static void firmwareSetupFlow() {
     SDL_Event e;
     navRepeat();
     while (pollUiEvent(e)) {
-      const RowInput input=rowInput(e,list,3,sel,row);
+      const RowInput input=rowInput(e,list,(int)items.size(),sel,row);
       if(input.kind==RowInput::Back) return;
-      if(input.kind!=RowInput::Choose) continue;
-      if(sel==0?doDownload():sel==1?doImport():doLocal()) return;
+      if(input.kind!=RowInput::Choose||items[sel]==State) continue;
+      if(items[sel]==Download?doDownload():items[sel]==Browse?doImport():doLocal()) return;
       if(railLeaving()) return;
     }
     g_page();
@@ -7144,8 +6432,87 @@ static void firmwareSetupFlow() {
   }
 }
 
-// Extract the bundled emulator to the SD so it can be chainloaded (the Switch can't chainload a
-// file embedded in another .nro's romfs). Runs once; skipped by a build stamp on later launches.
+static constexpr char SETUP_DONE_KEY[]="Wrapper/SetupDone";
+
+// What a new installation needs. It opens at every start until it was closed once, and stays in Library & storage.
+static void setupScreen(){
+  enum Step { Firmware, Games, Compatibility, Modules, Library };
+  const int count=g_rail?Library:Library+1;
+  bool firmware=false;
+  int modules=0;
+  const auto look=[&]{
+    firmware=firmware_is_installed();
+    modules_refresh();
+    modules=0;
+    for(int index=0;index<modules_count();index++) if(modules_installed(index)) modules++;
+  };
+  look();
+  const auto step=[](ui::Icon icon,const char *label,const char *detail,const std::string &value={},SDL_Color color=ui::SOFT){
+    ui::Row item;
+    item.kind=ui::Row::Opens;
+    item.icon=icon;
+    item.label=tr(label);
+    item.detail=tr(detail);
+    item.value=value;
+    item.valueColor=color;
+    return item;
+  };
+  const auto row=[&](int index){
+    switch(index){
+      case Firmware:
+        return step(ui::Icon::System,"PS Vita firmware","Fonts, videos and system dialogs for your games. From Sony, as a download or as files.",
+                    tr(firmware?"Installed":"Needed"),firmware?ui::GOOD:ui::WARNING);
+      case Games:
+        return step(ui::Icon::Download,"Install games","Packages (.pkg), archives (.vpk, .zip, .7z) and folders, from the SD card, USB or the network.",
+                    g_games.empty()?tr("Optional"):std::to_string(g_games.size()),g_games.empty()?ui::SOFT:ui::GOOD);
+      case Compatibility:
+        return step(ui::Icon::Check,"Compatibility database","Shows in the library how well each game runs.",
+                    tr(compatdb_loaded()?"Done":"Optional"),compatdb_loaded()?ui::GOOD:ui::SOFT);
+      case Modules:
+        return step(ui::Icon::Wrench,"Homebrew modules","The shader compiler and plugins that some homebrew needs.",
+                    modules?std::to_string(modules)+" / "+std::to_string(modules_count()):tr("Optional"),modules==modules_count()?ui::GOOD:ui::SOFT);
+      default:
+        return step(ui::Icon::Play,"Go to the library","This page stays in Settings > Library & storage.");
+    }
+  };
+  int sel=!firmware?Firmware:g_games.empty()?Games:count-1;
+  const SettingsPage open;
+  ui::List list;
+  const PageScope page([&]{
+    list.Layout(drawPageFrame(uiText("First steps")),count,count>Library?std::vector<ui::List::Group>{{0,""},{Library,""}}:std::vector<ui::List::Group>{},
+                g_rail!=nullptr,false,74);
+    drawRows(list,sel,row);
+  });
+  beginScreenFx();
+  for(bool finished=false;!finished;){
+    if(!beginUiFrame()||railLeaving()) return;
+    SDL_Event event;
+    navRepeat();
+    while(!finished&&pollUiEvent(event)){
+      const RowInput input=rowInput(event,list,count,sel,row);
+      if(input.kind==RowInput::Back||(input.kind==RowInput::Choose&&sel==Library)){ finished=true; continue; }
+      if(input.kind!=RowInput::Choose) continue;
+      switch(sel){
+        case Firmware: firmwareSetupFlow(); break;
+        case Games: runFileManager(); break;
+        case Compatibility: downloadCompatibilityDatabase(); break;
+        case Modules: homebrewModulesScreen(); break;
+      }
+      // (the emulator's installer comes back to this page)
+      if(g_pendingInstall||railLeaving()) return;
+      look();
+    }
+    g_page();
+    drawPageHints({{"A",sel==Library?"Continue":"Open"},{"B",g_rail?"Back":"Continue"}});
+    drawFadeIn();
+    presentUi();
+    waitForNextFrame();
+  }
+  storeSet(g_global,SETUP_DONE_KEY,"true");
+  storeSave(g_global,LAUNCHER_INI);
+}
+
+// The emulator is copied from romfs to the SD card, where it can be started: at the first start after an update.
 static bool validNro(const std::string &path, long long expectedSize) {
   struct stat fileStat{};
   if (stat(path.c_str(), &fileStat) != 0 || fileStat.st_size <= 0 ||
@@ -7244,14 +6611,16 @@ static bool ensureEmu() {
     remove(tmp.c_str());
     return false;
   }
-  static char buf[1 << 16]; size_t n; bool ok = true; long long written = 0; int lastPct = -1;
-  const std::string progressText=uiText("Preparing Vita3K...");
+  std::vector<char> buffer(1024 * 1024);
+  setvbuf(in, nullptr, _IONBF, 0);
+  setvbuf(out, nullptr, _IONBF, 0);
+  size_t n; bool ok = true; long long written = 0; int lastPct = -1;
   Sha256Context hashContext;
   sha256ContextCreate(&hashContext);
   appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
-  while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
-    if (fwrite(buf, 1, n, out) != n) { ok = false; break; }
-    sha256ContextUpdate(&hashContext,buf,n);
+  while ((n = fread(buffer.data(), 1, buffer.size(), in)) > 0) {
+    if (fwrite(buffer.data(), 1, n, out) != n) { ok = false; break; }
+    sha256ContextUpdate(&hashContext,buffer.data(),n);
     written += (long long)n;
     int pct = (int)((unsigned __int128)written * 100 / sourceStat.st_size);
     if (pct != lastPct) {
@@ -7261,7 +6630,9 @@ static bool ensureEmu() {
         if(!beginUiFrame()){ ok=false; break; }
         SDL_Event event; while(pollUiEvent(event)) {}
         if(g_exitRequested){ ok=false; break; }
-        drawSetupProgress(pct, progressText.c_str());
+        drawStatus(uiText("Preparing Vita3K..."),{},pct/100.0,std::to_string(pct)+"%");
+        drawLauncherMark();
+        presentUi();
       }
       lastPct = pct;
     }
@@ -7302,8 +6673,7 @@ static void cleanupLauncher() {
   stopCoverDecodeWorker();
   stopStorageWorker();
   LauncherUpdate_Shutdown();
-  // Import jobs and browser directory handles have unwound before cleanup.
-  // Retire SMB/USB while sockets are still alive, then tear networking down last.
+  // (before the network ends)
   Vita3KLauncher::Storage::Shutdown();
   for(auto &game:g_games)releaseGameArtwork(game);
   for (int i=1;i<4;i++) {
@@ -7319,7 +6689,7 @@ static void cleanupLauncher() {
   if(g_uiTarget) SDL_DestroyTexture(g_uiTarget);
   g_uiTarget=nullptr;
 
-  closeUiFonts();
+  ui::CloseFonts();
   if (g_plReady) plExit();
   g_plReady=false;
 
@@ -7332,76 +6702,58 @@ static void cleanupLauncher() {
   if (g_ttfReady) TTF_Quit();
   if (g_sdlReady) SDL_Quit();
   g_imgReady=g_ttfReady=g_sdlReady=false;
-  if (g_griddbReady) griddb_global_exit();
-  g_griddbReady=false;
-  if(g_networkReady){ curl_global_cleanup(); socketExit(); }
+  if (g_networkReady) griddb_global_exit();
   g_networkReady=false;
   if (g_romfsReady) romfsExit();
   g_romfsReady=false;
 }
 
+// (SDL has no message boxes on the Switch.)
 static int startupFailure(const char *message) {
-  if (g_sdlReady) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR,"Vita3K Launcher",message,g_win);
   cleanupLauncher();
-  return 0;
-}
-
-static int earlyStartupFailure(const char *message,Result result){
   consoleInit(nullptr);
-  printf("Vita3K-nx - early startup failure\n\n%s\n\n",message);
-  printf("Result: 0x%08X (module %u, description %u)\n\n",result,R_MODULE(result),R_DESCRIPTION(result));
-  printf("Press A to exit.");consoleUpdate(nullptr);
-  PadState failurePad;padConfigureInput(1,HidNpadStyleSet_NpadStandard);padInitializeDefault(&failurePad);
+  printf("Vita3K could not start.\n\n%s\n\nPress A to exit.",message);
+  consoleUpdate(nullptr);
+  PadState pad;
+  padConfigureInput(1,HidNpadStyleSet_NpadStandard);
+  padInitializeDefault(&pad);
   while(appletMainLoop()){
-    padUpdate(&failurePad);
-    if(padGetButtonsDown(&failurePad)&HidNpadButton_A)break;
-    svcSleepThread(16000000ULL);
+    padUpdate(&pad);
+    if(padGetButtonsDown(&pad)&HidNpadButton_A) break;
+    svcSleepThread(16'000'000);
   }
   consoleExit(nullptr);
   return 0;
 }
 
-
+#ifndef __SWITCH2__
 static bool isAppletMode(){
-#ifdef __SWITCH2__
-  return false; // (its only use is offering a HOME forwarder)
-#else
   const AppletType type=appletGetAppletType();
   return type!=AppletType_Application&&type!=AppletType_SystemApplication;
-#endif
 }
 
 static void runAppletInstaller(){
-  enum class State{Ready,Installing,Installed,Failed};
-  State state=State::Ready;std::string error,workerError;bool workerOk=false;
-  std::atomic_bool complete{false};std::thread worker;
-  auto finishWorker=[&]{if(worker.joinable())worker.join();};
-  auto install=[&]{
-    if(state==State::Installing)return;
-    finishWorker();complete.store(false,std::memory_order_release);error.clear();state=State::Installing;
-    worker=std::thread([&]{char message[512]{};workerOk=forwarder_create_launcher("romfs:/logo.png",message,sizeof(message));
-      workerError=workerOk?std::string{}:(message[0]?message:"Unknown installation error");
-      complete.store(true,std::memory_order_release);
-      SDL_Event wake{};wake.type=USB_STATUS_EVENT;SDL_PushEvent(&wake);});
+  enum class State{Ready,Installed,Failed};
+  State state=State::Ready;
+  std::string error;
+  const auto install=[&]{
+    char message[512]{};
+    bool installed=false;
+    runBusyTask("Installing HOME Menu shortcut...","Please wait while the shortcut is committed safely.",
+                [&]{ installed=forwarder_create_launcher("romfs:/logo.png",message,sizeof(message)); });
+    error=uiText(message[0]?message:"Unknown installation error");
+    state=installed?State::Installed:State::Failed;
   };
   beginScreenFx();
   const SDL_FRect box=ui::PopupRect(ui::PopupWidth(900),g_launcherPortrait?500:430);
   const SDL_FRect button{box.x+60,box.y+box.h-64-44,box.w-120,64};
   while(beginUiFrame()){
-    if(complete.exchange(false,std::memory_order_acq_rel)){finishWorker();error=std::move(workerError);state=workerOk?State::Installed:State::Failed;}
     SDL_Event event;while(pollUiEvent(event)){pumpStick(event);int x=0,y=0;
       const bool touched=touchFeed(event,&x,&y)==TOUCH_TAP&&ui::Contains(button,(float)x,(float)y);
       const bool confirm=touched||(event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CONFIRM);
-      if(state==State::Installing)continue;
-      if(confirm&&state==State::Installed){finishWorker();return;}
+      if(confirm&&state==State::Installed) return;
       if(confirm)install();
-      else if(event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CANCEL){finishWorker();return;}
-    }
-    if(state==State::Installing){
-      drawStatus(uiText("Installing HOME Menu shortcut..."),uiText("Please wait while the shortcut is committed safely."));
-      drawLauncherMark();
-      presentUi();waitForNextFrame();
-      continue;
+      else if(event.type==SDL_CONTROLLERBUTTONDOWN&&event.cbutton.button==BTN_CANCEL) return;
     }
     const bool installed=state==State::Installed,failed=state==State::Failed;
     clearUiBackground();
@@ -7422,31 +6774,52 @@ static void runAppletInstaller(){
     else drawFooterHints({{"A",failed?"Try again":"Install"},{"B","Exit"}});
     drawFadeIn();presentUi();waitForNextFrame();
   }
-  finishWorker();
 }
+#endif
+
+// Closed from the HOME Menu, a program ends where it is, with settings that aren't saved yet. With the lock, appletMainLoop()
+// says so and the console waits for main() to return.
+struct ExitLock {
+  ExitLock(){ appletLockExit(); }
+  ~ExitLock(){
+#ifdef __SWITCH2__
+    nx2ExitReleaseLockLast();
+#else
+    appletUnlockExit();
+#endif
+  }
+};
 
 int main(int argc, char **argv){
+  const ExitLock exitLock;
 #ifdef __SWITCH2__
   nx2DisplayInit();
 #endif
-  std::string positionalForwarderArgument,directGameArgument;
-  if(argc>=2&&argv[1]&&argv[1][0]&&argv[1][0]!='-')
-    positionalForwarderArgument=argv[1];
-  for(int index=1;index+1<argc;index++) if(!strcmp(argv[index],"-g")){
-    directGameArgument=argv[index+1];
-    break;
-  }
-  g_directForwarderBoot=!positionalForwarderArgument.empty()||!directGameArgument.empty();
-
-  // Remember where this launcher was actually launched from, so HOME forwarders chainload the
-  // real launcher location instead of a hardcoded path.
+  // The core names this launcher without quotes: a path with spaces arrives in pieces.
   extern std::string g_forwarderSelfPath;
-  if(argc>=1 && argv[0] && argv[0][0]) g_forwarderSelfPath=argv[0];
+  g_forwarderSelfPath=argc?argv[0]:"";
+  int next=1;
+  struct stat self{};
+  if(stat(g_forwarderSelfPath.c_str(),&self)!=0){
+    std::string joined=g_forwarderSelfPath;
+    for(int index=1;index<argc;index++){
+      joined+=std::string(" ")+argv[index];
+      if(stat(joined.c_str(),&self)!=0) continue;
+      g_forwarderSelfPath=joined;
+      next=index+1;
+      break;
+    }
+  }
+  std::string directGameArgument;   // from a HOME shortcut: -g and a title ID, or a path
+  if(next<argc&&argv[next][0]&&argv[next][0]!='-') directGameArgument=argv[next];
+  for(int index=next;index+1<argc;index++) if(!strcmp(argv[index],"-g")){ directGameArgument=argv[index+1]; break; }
+  if(consumeFrontendRequest()) directGameArgument.clear();
+  g_directForwarderBoot=!directGameArgument.empty();
+
   g_launcherNroPath=LauncherUpdate_ResolveLauncherPath(g_forwarderSelfPath);
   std::string updateRecoveryError;
   const bool updateRecoveryOk=LauncherUpdate_RecoverInstallation(g_launcherNroPath,updateRecoveryError);
-  const Result romfsResult=romfsInit();
-  if(R_FAILED(romfsResult)) return earlyStartupFailure("Could not mount the embedded launcher RomFS.",romfsResult);
+  if(R_FAILED(romfsInit())) return startupFailure("Its files could not be read.");
   g_romfsReady=true;
   struct stat launcherStat{};
   recoverAtomicFile(LAUNCHER_INI);
@@ -7455,21 +6828,22 @@ int main(int argc, char **argv){
   LauncherLocalization::SetLanguage(storeGet(g_global,"Wrapper/Language","system"));
   SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS,"1");
   SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY,"linear");
-  if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_GAMECONTROLLER|SDL_INIT_AUDIO)!=0){ return startupFailure("SDL initialization failed."); }
+  if(SDL_Init(SDL_INIT_VIDEO|SDL_INIT_GAMECONTROLLER)!=0) return startupFailure("SDL initialization failed.");
   g_sdlReady=true;
-  // Opening audio before applet focus can stall audren and hang SDL_CloseAudioDevice.
-  for(int i=0;i<200&&appletGetFocusState()!=AppletFocusState_InFocus;i++){
-    if(!appletMainLoop())break;
-    svcSleepThread(10000000ULL);
-  }
-  uiAudioInit();
+  if(!g_directForwarderBoot) uiAudioInit();
   if(TTF_Init()!=0) return startupFailure("Font initialization failed.");
   g_ttfReady=true;
   const int imageFlags=IMG_INIT_PNG|IMG_INIT_JPG;
   if((IMG_Init(imageFlags)&imageFlags)!=imageFlags) return startupFailure("Image initialization failed.");
   g_imgReady=true;
-  if(appletGetOperationMode()==AppletOperationMode_Console){ SW=1920; SH=1080; }
-  g_win=SDL_CreateWindow("Vita3K",0,0,SW,SH,SDL_WINDOW_FULLSCREEN);
+#ifdef __SWITCH2__
+  // (the Switch 2's handheld screen is 1080p as well)
+  g_win=SDL_CreateWindow("Vita3K",0,0,1920,1080,SDL_WINDOW_FULLSCREEN);
+#else
+  // Resizable: SDL then gives it the size for the TV or for the handheld screen when the console is docked or undocked.
+  const bool docked=appletGetOperationMode()==AppletOperationMode_Console;
+  g_win=SDL_CreateWindow("Vita3K",0,0,docked?1920:1280,docked?1080:720,SDL_WINDOW_RESIZABLE);
+#endif
   if(!g_win) return startupFailure("Could not create the launcher window.");
   g_ren=SDL_CreateRenderer(g_win,-1,SDL_RENDERER_ACCELERATED|SDL_RENDERER_PRESENTVSYNC);
   if(!g_ren) return startupFailure("Could not create the launcher renderer.");
@@ -7484,27 +6858,29 @@ int main(int argc, char **argv){
   }
   g_outputW=SW;g_outputH=SH;
   if(!configureLauncherOrientation(0)) return startupFailure("Could not configure the launcher display.");
-  ui::Init({g_ren,drawText,textWidth,textHeight});
-  { SDL_Surface *ls=IMG_Load("romfs:/logo.png"); if(ls){ g_logo=SDL_CreateTextureFromSurface(g_ren,ls); SDL_FreeSurface(ls); } }
-  makeFlags();   // region-flag badges (rendered once, reused per game)
+  ui::Init(g_ren);
+  g_logo=takeTexture(ui::LoadPicture("romfs:/logo.png"));
+  makeFlags();
 
   for(int i=0;i<SDL_NumJoysticks();i++) if(SDL_IsGameController(i)){ openController(i); break; }
 
   if(R_FAILED(plInitialize(PlServiceType_User))) return startupFailure("System font service initialization failed.");
   g_plReady=true;
   if(!loadUiFonts()) return startupFailure("Could not load the system font.");
+#ifndef __SWITCH2__
   if(isAppletMode()){
-    applyLauncherAppearance();runAppletInstaller();cleanupLauncher();return 0;
+    applyLauncherAppearance();
+    runAppletInstaller();
+    cleanupLauncher();
+    return 0;
   }
-  if(R_SUCCEEDED(socketInitializeDefault())){
-    if(curl_global_init(CURL_GLOBAL_ALL)==CURLE_OK) g_networkReady=true;
-    else socketExit();
+#endif
+  if(!g_directForwarderBoot){
+    g_networkReady=griddb_global_init();
+    Vita3KLauncher::Storage::SetUsbStatusCallback(storageStatusWake,nullptr);
+    LauncherUpdate_SetWakeCallback(storageStatusWake,nullptr);
   }
-  g_griddbReady=g_networkReady&&griddb_global_init();
-  Vita3KLauncher::Storage::SetUsbStatusCallback(storageStatusWake,nullptr);
-  LauncherUpdate_SetWakeCallback(storageStatusWake,nullptr);
 
-  // First-launch bootstrap: create and validate the SD folder skeleton.
   const char *directories[]={
     "sdmc:/switch",DATA_DIR,COVERS_DIR,GAMECFG_DIR,
     "sdmc:/switch/vita3k/vita","sdmc:/switch/vita3k/vita/ux0",APP_DIR,
@@ -7513,15 +6889,14 @@ int main(int argc, char **argv){
   for(const char *directory:directories)
     if(!ensureDirectory(directory)) return startupFailure("Could not create the Vita3K data directories.");
   shareLsfgDll();
-  compatdb_load(CACHE_DIR);
-  std::string importRecoveryError;
-  const bool importRecoveryOk=recoverInterruptedImports(importRecoveryError);
+  if(!g_directForwarderBoot){
+    compatdb_load(CACHE_DIR);
+    cleanInstallFolder();
+  }
 
   storeLoad(g_titles, TITLES_INI);
   storeLoad(g_recent, RECENT_INI);
   if (firstRun) {
-    // Seed a fresh launcher.ini with defaults + a blank SteamGridDB key line.
-    // First launch only - never rewrite an existing config (would clobber a set key).
     g_active = &g_global;
     storeSet(g_global, "Wrapper/SteamGridDBKey", "");
     storeSet(g_global, "Wrapper/UiSounds", "true");
@@ -7537,16 +6912,15 @@ int main(int argc, char **argv){
     storeSet(g_global, "Wrapper/CheckUpdatesOnStartup", "true");
     storeSet(g_global, "Storage/SmbCount", "0");
     storeSet(g_global, "Browser/FavoriteCount", "0");
-    commitAll();                        // write every managed setting at its default
-    storeSave(g_global, LAUNCHER_INI);  // create launcher.ini immediately
+    commitAll();
+    storeSave(g_global, LAUNCHER_INI);
   } else {
     bool changed=false;
     if(storeHas(g_global,"Wrapper/LauncherPortrait")&&!storeHas(g_global,"Wrapper/LauncherRotation")){
       storeSet(g_global,"Wrapper/LauncherRotation",!strcmp(storeGet(g_global,"Wrapper/LauncherPortrait","false"),"true")?"1":"0");
       storeRemove(g_global,"Wrapper/LauncherPortrait");changed=true;
     }
-    // Migrate the old one-off SMB fields into the reusable Library & storage
-    // share list, then remove them from the Launcher settings namespace.
+    // The network share of the first versions
     if(!storeHas(g_global,"Storage/SmbCount")){
       const std::string server=trim(storeGet(g_global,"Wrapper/SmbServer",""));
       const std::string share=trim(storeGet(g_global,"Wrapper/SmbShare",""));
@@ -7585,53 +6959,43 @@ int main(int argc, char **argv){
     if(rotation<0||rotation>3){storeSet(g_global,"Wrapper/LauncherRotation","0");changed=true;}
     if(changed) storeSave(g_global,LAUNCHER_INI);
   }
-  if(LauncherLocalization::FindLanguage(storeGet(g_global,"Wrapper/Language","system"))<0)
-    storeSet(g_global,"Wrapper/Language","system");
   LauncherLocalization::SetLanguage(storeGet(g_global,"Wrapper/Language","system"));
   applyLauncherAppearance();
   uiAudioSetEnabled(strcmp(storeGet(g_global,"Wrapper/UiSounds","true"),"false")!=0);
-  FrontendRequest frontendRequest=consumeFrontendRequest();
-  if(frontendRequest.present){
-    positionalForwarderArgument.clear();
-    directGameArgument.clear();
-    g_directForwarderBoot=false;
-  }
-  std::string directGameKey;
-  if(!directGameArgument.empty()) directGameKey=forwarderTitleId(directGameArgument);
-  else if(!positionalForwarderArgument.empty()) directGameKey=forwarderTitleId(positionalForwarderArgument);
-  const bool directGameRequested=!directGameArgument.empty()||!positionalForwarderArgument.empty();
-  if(directGameRequested&&directGameKey.empty()){
+  const std::string directGameKey=g_directForwarderBoot?forwarderTitleId(directGameArgument):std::string{};
+  if(g_directForwarderBoot&&directGameKey.empty()){
     modalMessageStatic("Game not found",{
       "The shortcut does not point to an installed Vita title.",
       "Reinstall the game or recreate the HOME shortcut."});
     cleanupLauncher();
     return 1;
   }
-  if(!directGameRequested){
+  if(!g_directForwarderBoot){
     startCoverDecodeWorker();
     startStorageWorker();
   }
   if(!updateRecoveryOk) modalMessage("Update recovery failed",{uiText(updateRecoveryError),uiText("The installed launcher was left unchanged where possible.")});
-  if(!importRecoveryOk) modalMessage("Import recovery failed",{uiText(importRecoveryError),uiText("No new installer job was started.")});
+  if(storeHas(g_global,UPDATE_ERROR_KEY)){
+    modalMessage("Update failed",{uiText(storeGet(g_global,UPDATE_ERROR_KEY,""))});
+    storeRemove(g_global,UPDATE_ERROR_KEY);
+    storeSave(g_global,LAUNCHER_INI);
+  }
   loadLibraryOrganization();
-  if(!directGameRequested) startGameScan();
+  if(!g_directForwarderBoot) startGameScan();
 
   int sel=0;
   bool keepLibrarySelection=false;
   bool running=true, launch=false;
-  std::string launchKey;   // key of the game being launched (== title id; per-game cfg)
-  std::string launchTid;   // Vita title id, passed to the emulator as "-r <TITLEID>"
+  std::string launchKey;   // the title ID of the game to start
 
   if(!directGameKey.empty()){
     recordPlayed(directGameKey);
     launchKey=directGameKey;
-    launchTid=directGameKey;
     launch=true;
     running=false;
   }
-  if(!launch&&g_griddbReady&&strcmp(storeGet(g_global,"Wrapper/CheckUpdatesOnStartup","true"),"false")!=0)
+  if(!launch&&g_networkReady&&strcmp(storeGet(g_global,"Wrapper/CheckUpdatesOnStartup","true"),"false")!=0)
     LauncherUpdate_StartCheck(installedReleaseTag());
-
 
 #ifndef __SWITCH2__
   // Shown once, after an update or a new install.
@@ -7641,22 +7005,15 @@ int main(int argc, char **argv){
   }
 #endif
 
-  // First-start firmware nudge (once): games need the PS Vita firmware for fonts,
-  // video and dialogs. Skipped on a forwarder headless boot (launch already set).
-  if(!launch && !firmware_is_installed() && strcmp(storeGet(g_global,"Wrapper/FwPromptShown","0"),"1")!=0){
-    storeSet(g_global,"Wrapper/FwPromptShown","1"); storeSave(g_global,LAUNCHER_INI);   // nag only once
-    if(confirmBoxStatic("PS Vita firmware not installed", {
-          "Vita games need the PS Vita firmware installed for",
-          "fonts, video playback and system dialogs to work.",
-          "",
-          "Set it up now?  (downloads ~350 MB)" })){
-      firmwareSetupFlow();
-      if(g_pendingInstall) running=false;   // download done -> skip the grid, chainload Vita3K --install
-    }
+  if(!firstRun&&!storeHas(g_global,SETUP_DONE_KEY)&&firmware_is_installed()) storeSet(g_global,SETUP_DONE_KEY,"true");
+  if(!launch&&strcmp(storeGet(g_global,SETUP_DONE_KEY,"false"),"true")){
+    setupScreen();
+    if(g_pendingInstall) running=false;
+    else if(std::exchange(g_rescanAfterSettings,false)) startGameScan();
   }
 
   auto selectGame=[&](Game &game){
-    recordPlayed(game.key);launchKey=game.key;launchTid=game.title_id;launch=true;running=false;
+    recordPlayed(game.key);launchKey=game.key;launch=true;running=false;
   };
   auto changeLibraryTab=[&](int tab){
     selectLibraryTab(tab,sel);keepLibrarySelection=true;
@@ -7686,6 +7043,7 @@ int main(int argc, char **argv){
     keepLibrarySelection=true;g_settingsFocused=false;
   };
   const PageScope libraryPage([&]{ drawLibrary(sel); });
+libraryLoop:
   while(running&&beginUiFrame()){
     if(!g_libraryScan.finalized){
       const std::string selected=keepLibrarySelection&&visibleGame(sel)?visibleGame(sel)->key:std::string{};
@@ -7752,7 +7110,11 @@ int main(int argc, char **argv){
           if(!g_settingsFocused)if(Game *game=visibleGame(sel)){
             const std::string key=game->key;const int result=perGameMenu(*game);
             if(result==1)selectGame(*game);
-            else if(result==2){startGameScan();sel=0;keepLibrarySelection=false;}
+            else if(result==2){
+              releaseGameArtwork(*game);
+              g_games.erase(g_games.begin()+(game-g_games.data()));
+              applySort();
+            }
             else {applySort();sel=visibleIndexForKey(key);}
             beginScreenFx();
           }
@@ -7780,7 +7142,6 @@ int main(int argc, char **argv){
     pollUpdateNotification();renderGrid(sel);waitForNextFrame(!g_libraryScan.finalized);
   }
 
-  // persist the launcher's global store (the emulator never touches launcher.ini).
   g_active=&g_global;
   if(launch) commitAll();
   storeSave(g_global, LAUNCHER_INI);
@@ -7789,61 +7150,59 @@ int main(int argc, char **argv){
   const LauncherUpdateSnapshot updateToInstall=LauncherUpdate_GetSnapshot();
   if(installLauncherUpdate){launch=false;g_pendingInstall=false;}
 
-  // Prepare the chainload while SDL is still up. The bundled core is extracted
-  // only on demand, keeping first boot and ordinary launcher-only use instant.
-  bool willChain = false, willInstall = false;
+  bool ready=false;
   if(g_pendingInstall&&toastVisible()){ drawStatus(std::exchange(g_toastMessage,{})); presentUi(); }
-  if((launch || g_pendingInstall) && envHasNextLoad()){
-    const bool haveEmu=ensureEmu();
-    bool configOk=true;
-    if(launch){
-      appletSetCpuBoostMode(ApmCpuBoostMode_FastLoad);
-      configOk=writeConfigYml(buildEffectiveSettings(launchKey));   // global + per-game -> config.yml
-      appletSetCpuBoostMode(ApmCpuBoostMode_Normal);
+  if(launch||g_pendingInstall){
+    if(!envHasNextLoad())
+      modalMessageStatic("Launch failed",{"This loader cannot start another program: open Vita3K from the Homebrew Menu."});
+    else if(!ensureEmu()){
+      if(!g_exitRequested) modalMessageStatic("Emulator setup failed",{
+        "Could not prepare the bundled Vita3K core.",
+        "The SD card may be full or write-protected.",
+        "","Free up space and try again."});
+    }else if(launch&&!writeConfigYml(buildEffectiveSettings(launchKey)))
+      modalMessageStatic("Launch configuration failed",{
+        "Vita3K configuration could not be updated safely.",
+        "The previous settings were preserved.",
+        "Check free SD space and file permissions."});
+    else ready=true;
+    if(!ready&&!g_directForwarderBoot&&!g_exitRequested){
+      launch=g_pendingInstall=false;
+#ifdef __SWITCH2__
+      g_gameShareRequested=false;
+#endif
+      running=true;
+      goto libraryLoop;
     }
-    if(haveEmu&&configOk){ willInstall = g_pendingInstall; willChain = launch && !g_pendingInstall; }
-    else if(!haveEmu){ modalMessageStatic("Emulator setup failed",{
-      "Could not prepare the bundled Vita3K core.",
-      "The SD card may be full or write-protected.",
-      "","Free up space and try again."}); }
-    else { modalMessageStatic("Launch configuration failed",{
-      "Vita3K configuration could not be updated safely.",
-      "The previous settings were preserved.",
-      "Check free SD space and file permissions."
-    }); }
   }
 
   cleanupLauncher();
 
   if(installLauncherUpdate){
-    const bool installed=LauncherUpdate_InstallDownloaded(g_launcherNroPath);
-    if(installed){
-      if(!updateToInstall.release.tag.empty()){
-        storeSet(g_global,INSTALLED_RELEASE_TAG_KEY,updateToInstall.release.tag.c_str());
-        storeSave(g_global,LAUNCHER_INI);
-      }
-        return 0;
-    }
-    LauncherUpdateSnapshot failure=LauncherUpdate_GetSnapshot();
+    if(LauncherUpdate_InstallDownloaded(g_launcherNroPath)){
+      if(!updateToInstall.release.tag.empty()) storeSet(g_global,INSTALLED_RELEASE_TAG_KEY,updateToInstall.release.tag.c_str());
+    }else storeSet(g_global,UPDATE_ERROR_KEY,LauncherUpdate_GetSnapshot().error.c_str());
+    storeSave(g_global,LAUNCHER_INI);
     return 0;
   }
+  if(!ready) return 0;
 
-  // envSetNextLoad(path, argv): the emulator parses "-r <TITLEID>" / "--install" from argv.
-  // Pass "--return <this launcher>" so the emulator boots us back after installing.
-  // "--ui-language" gives it the language of the launcher, for its quick menu and its installer screen.
-  const std::string uiLanguage=" --ui-language "+std::string(LauncherLocalization::CurrentLanguage());
-  if(willInstall){ std::string a=std::string(EMU_NRO)+" --install"+uiLanguage; if(!g_forwarderSelfPath.empty()) a+=" --return "+g_forwarderSelfPath; envSetNextLoad(EMU_NRO, a.c_str()); }
-  else if(willChain){
-    std::string args=std::string(EMU_NRO)+" -r "+launchTid+uiLanguage;
+  // With --return, the emulator starts this launcher again at its end.
+  std::string args=std::string(EMU_NRO)+(g_pendingInstall?" --install":" -r "+launchKey);
+  // The emulator shows its quick menu and its installer in the language of the launcher.
+  args+=" --ui-language "+std::string(LauncherLocalization::CurrentLanguage());
 #ifdef __SWITCH2__
-    if(!strcmp(storeGet(g_global,CPU_BOOST_KEY,"false"),"true")) args+=" --cpu-boost";
+  if(!g_pendingInstall){
+    Store perGame;
+    storeLoad(perGame,(std::string(GAMECFG_DIR)+"/"+launchKey+".ini").c_str());
+    if(!strcmp(storeGet(perGame,CPU_BOOST_KEY,storeGet(g_global,CPU_BOOST_KEY,"false")),"true")) args+=" --cpu-boost";
     if(g_gameShareRequested){
       args+=" --gameshare";
       if(!strcmp(storeGet(g_global,GAMESHARE_PLAYER_KEY,"shared"),"guest")) args+=" --gameshare-guest-only";
     }
-#endif
-    if(!g_forwarderSelfPath.empty()) args+=" --return "+g_forwarderSelfPath;
-    envSetNextLoad(EMU_NRO,args.c_str());
   }
+#endif
+  if(!g_forwarderSelfPath.empty()) args+=" --return \""+g_forwarderSelfPath+"\"";
+  envSetNextLoad(EMU_NRO,args.c_str());
   return 0;
 }

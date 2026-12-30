@@ -64,14 +64,8 @@ enum RingIndex : size_t {
     RING_COUNT
 };
 
-// 3D engine methods written directly, as the library sets these two wrong
-constexpr uint32_t METHOD_BLEND_ALPHA_DST = 0x20010786;
-constexpr uint32_t METHOD_USER_CLIP_ENABLE = 0x20010544;
-
 constexpr uint32_t MAX_SUBMISSIONS = 128;
 constexpr uint32_t COMMAND_CHUNK_SIZE = 64 * 1024;
-// dkCmdBufBindVtxBuffers reserves 5 words a buffer and writes 6, past the end of the chunk
-constexpr uint32_t COMMAND_CHUNK_SLACK = 256;
 
 struct Image {
     DkImage handle{};
@@ -160,20 +154,6 @@ struct VisibilityQuery {
     const uint64_t *reports;
 };
 
-// Requests for the wait thread, which handles them in order
-struct FenceWaitRequest {
-    DkFence fence;
-};
-
-struct NotificationRequest {
-    SceGxmNotification notifications[2];
-};
-
-struct SyncSignalRequest {
-    SceGxmSyncObject *sync;
-    uint32_t timestamp;
-};
-
 struct ColorSurfaceCacheInfo;
 
 // copy what the GPU wrote to guest memory
@@ -185,17 +165,8 @@ struct BufferSyncRequest {
     ColorSurfaceCacheInfo *cache_info = nullptr;
     uint32_t generation = 0;
     uint32_t sync_generation = 0;
+    SceGxmColorFormat format{};
     bool partial = false;
-};
-
-// write the visibility buffer entries of a scene
-struct VisibilityResolveRequest {
-    std::vector<VisibilityQuery> *queries;
-};
-
-// the readback ring is free up to head
-struct ReadbackDoneRequest {
-    uint64_t head;
 };
 
 struct PostSurfaceSyncRequest {
@@ -204,6 +175,8 @@ struct PostSurfaceSyncRequest {
     uint32_t generation;
     // skips recording synced_hash if the surface was bound again since
     uint32_t sync_generation;
+    // the component order can be another one by then too
+    SceGxmColorFormat format;
     DkScissor rect;
     // in the format of its image
     const uint8_t *source;
@@ -211,27 +184,6 @@ struct PostSurfaceSyncRequest {
     // the rest of guest memory is behind the image
     bool partial;
 };
-
-using CallbackRequestFunction = std::function<void()>;
-struct CallbackRequest {
-    CallbackRequestFunction *callback;
-    bool wait_for_gpu = false;
-};
-
-struct DisplayFrameDoneRequest {
-    uint64_t frame_id;
-};
-
-using WaitThreadRequest = std::variant<
-    FenceWaitRequest,
-    NotificationRequest,
-    SyncSignalRequest,
-    BufferSyncRequest,
-    VisibilityResolveRequest,
-    ReadbackDoneRequest,
-    PostSurfaceSyncRequest,
-    CallbackRequest,
-    DisplayFrameDoneRequest>;
 
 struct Submission {
     DkFence fence{};
@@ -264,14 +216,16 @@ struct DKContext : public renderer::Context {
     int32_t small_draw_x1 = 0;
     int32_t small_draw_y1 = 0;
 
-    // last lookups of textures that are not surfaces, valid until the scene, the guest memory or the cache changes
+    // last lookups of textures that are not surfaces, valid until the scene, the guest memory or their binding changes
     struct BoundTexture {
         std::array<uint32_t, 4> descriptor{};
         uint64_t scene_timestamp = 0;
         uint64_t hash_generation = 0;
-        uint64_t cache_changes = 0;
+        TextureCache::Binding binding;
         uint64_t palette_hash = 0;
         DkResHandle handle = 0;
+        // the format of the texture, for the shaders
+        SceGxmTextureFormat hint{};
     };
     std::array<BoundTexture, 512> bound_textures;
 
@@ -345,6 +299,10 @@ struct DKContext : public renderer::Context {
 
     // Scale applied to the preserved guest viewport and region clip per scene.
     float surface_downscale = 1.0f;
+    // How many times larger than viewport, around its center, the viewport of the last draw is (see get_host_guard_band)
+    float viewport_growth = 1.0f;
+    // scissor, or what the guard band leaves of it for the last draw (see get_guard_band_pixels)
+    DkScissor scissor_set{};
     bool viewport_is_flat = true;
     float viewport_x_offset = 0.0f;
     float viewport_y_offset = 0.0f;
@@ -391,7 +349,8 @@ struct DKContext : public renderer::Context {
     void bind_targets();
     void begin_visibility_query();
     void end_visibility_query();
-    void stop_recording(const SceGxmNotification &notif1, const SceGxmNotification &notif2, bool submit = true);
+    // What the guest reads of the scene is queued for it when it is submitted.
+    void stop_recording(bool submit = true);
 
     // check (when the render target has macroblock set) if we are drawing to another block
     void check_for_macroblock_change(bool is_draw);
@@ -404,6 +363,9 @@ struct DKRenderTarget : public renderer::RenderTarget {
     // Original dimensions, restored before applying per-scene MSAA scaling.
     uint16_t base_width;
     uint16_t base_height;
+    // of the depth and the mask, 4 times bigger with MSAA for surfaces without downscale
+    uint32_t sample_width;
+    uint32_t sample_height;
     // used when the scene has no surface of its own
     Image color;
     Image depthstencil;
@@ -412,10 +374,14 @@ struct DKRenderTarget : public renderer::RenderTarget {
     bool mask_may_reject = true;
     // fill the mask with ones before the scene writes to it
     bool mask_clear_pending = false;
-    bool mask_initialized = false;
 
     DKRenderTarget(DKState &state, const SceGxmRenderTargetParams &params);
     ~DKRenderTarget() override;
+
+    // The images are made when a scene needs them, nullptr if there is no memory for one
+    Image *get_color();
+    Image *get_depthstencil();
+    Image *get_mask();
 };
 
 struct DKFragmentProgram : public renderer::FragmentProgram {

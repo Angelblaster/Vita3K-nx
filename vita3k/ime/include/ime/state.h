@@ -43,6 +43,9 @@ struct ImeLangState {
 struct Ime {
     ImeLangState lang;
     std::mutex mutex;
+    // Held while the text goes to the buffer of the game, which can wait for the render thread. That one never takes this
+    // lock. Taken before the other one.
+    std::mutex buffer_mutex;
 
     bool state = false;
     SceImeEditText edit_text;
@@ -52,7 +55,6 @@ struct Ime {
     uint32_t caps_level = 0;
     uint32_t caretIndex = 0;
     std::deque<ImeEvent> events; // for the next sceImeUpdate, hold the mutex
-    SceImeRect preedit_rect{}; // from sceImeSetPreeditGeometry, for its CHANGE_SIZE event
 
     void deinit() {
         state = false;
@@ -63,6 +65,5 @@ struct Ime {
         caps_level = 0;
         caretIndex = 0;
         events.clear();
-        preedit_rect = {};
     }
 };

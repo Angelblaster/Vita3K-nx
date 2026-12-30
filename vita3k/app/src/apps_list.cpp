@@ -37,7 +37,9 @@
 #endif
 #include <cstdint>
 #include <ctime>
+#include <fstream>
 #include <mutex>
+#include <random>
 #include <vector>
 
 static constexpr uint32_t CACHE_VERSION = 1;
@@ -66,12 +68,10 @@ static bool directory_exists_noexcept(const fs::path &path) {
 
 static int64_t get_path_write_time(const fs::path &path) {
     std::error_code error;
-    if (!fs::exists(path, error) || error)
-        return -1;
-
     const auto write_time = fs::last_write_time(path, error);
     if (error) {
-        LOG_WARN("Failed to read timestamp for '{}': {}", path, error.message());
+        if (error != std::errc::no_such_file_or_directory)
+            LOG_WARN("Failed to read timestamp for '{}': {}", path, error.message());
         return -1;
     }
     return static_cast<int64_t>(write_time.time_since_epoch().count());
@@ -84,12 +84,9 @@ static std::vector<AppCacheSource> collect_app_cache_sources(const EmuEnvState &
 
     std::vector<AppCacheSource> sources;
     const auto append_source = [&](const fs::path &title_path) {
-        if (title_path.empty() || !directory_exists_noexcept(title_path)
-            || title_path.filename() == "." || title_path.filename() == "..")
-            return;
-
         const auto title_id = title_path.filename().generic_string();
-        if (title_id.ends_with("_dec"))
+        // an install has its own folders there, with a dot
+        if (title_id.empty() || title_id.starts_with(".") || title_id.ends_with("_dec"))
             return;
         if (title_id == "NPXS10007" && find_title_license(emuenv.vita_fs_path, title_id).empty())
             return;
@@ -108,18 +105,18 @@ static std::vector<AppCacheSource> collect_app_cache_sources(const EmuEnvState &
         return {};
     }
     while (dirent *entry = readdir(directory)) {
-        const std::string name = entry->d_name;
-        if (name.empty() || name == "." || name == "..")
-            continue;
-        append_source(app_path / name);
+        if (entry->d_type == DT_DIR)
+            append_source(app_path / entry->d_name);
     }
     closedir(directory);
 #else
     std::error_code error;
     fs::directory_iterator entry(app_path, error);
     const fs::directory_iterator end;
-    for (; !error && entry != end; entry.increment(error))
-        append_source(entry->path());
+    for (; !error && entry != end; entry.increment(error)) {
+        if (directory_exists_noexcept(entry->path()))
+            append_source(entry->path());
+    }
     if (error) {
         LOG_WARN("Stopped scanning app directory '{}': {}", app_path, error.message());
     }
@@ -304,7 +301,7 @@ static SharedAppDataUsage find_shared_app_data(
     SharedAppDataUsage usage{};
     while (it != fs::directory_iterator{}) {
         const auto other_app_path{ it->path().filename().string() };
-        if (other_app_path != app_path && !other_app_path.ends_with("_dec")) {
+        if (other_app_path != app_path && !other_app_path.starts_with(".") && !other_app_path.ends_with("_dec")) {
             const bool is_app_directory = fs::is_directory(it->path(), err);
             if (err) {
                 LOG_WARN("Unable to inspect installed app '{}': {}", it->path(), err.message());
@@ -358,6 +355,7 @@ static SharedAppDataUsage find_shared_app_data(
 } // namespace
 
 bool init_apps_list(EmuEnvState &emuenv) {
+    load_app_times(emuenv);
     if (!load_cached_apps(emuenv))
         return scan_apps(emuenv);
     return true;
@@ -477,39 +475,86 @@ AppEntry read_app_info(EmuEnvState &emuenv, const std::string &title_id) {
     return app;
 }
 
-void load_app_times(EmuEnvState &emuenv) {
-    auto &state = emuenv.app.apps_list;
-    std::lock_guard<std::mutex> lock(state.mutex);
+static fs::path get_app_times_path(const EmuEnvState &emuenv) {
+    return emuenv.vita_fs_path / "ux0/user/time.xml";
+}
 
-    state.app_times.clear();
-    const auto time_path{ emuenv.vita_fs_path / "ux0/user/time.xml" };
-    if (!fs::exists(time_path))
-        return;
+// The first of time.xml.corrupted, time.xml.1.corrupted, ... that does not exist, so an earlier copy is never replaced
+static fs::path get_unused_corrupted_path(const fs::path &time_path, std::error_code &error) {
+    for (int i = 0; i < 64; i++) {
+        fs::path candidate{ time_path };
+        candidate += i == 0 ? std::string(".corrupted") : fmt::format(".{}.corrupted", i);
+        if (!fs::exists(candidate, error) && !error)
+            return candidate;
+        if (error)
+            return {};
+    }
+    error = std::make_error_code(std::errc::file_exists);
+    return {};
+}
 
-    pugi::xml_document doc;
-    if (!doc.load_file(time_path.c_str())) {
-        LOG_ERROR("time.xml is corrupted at {}; removing.", time_path);
-        fs::remove(time_path);
-        return;
+// The caller holds state.mutex. Returns false when time.xml exists but could neither be read nor moved
+// aside: replacing it then would lose the records it holds, so the caller must not save. The records in
+// memory are replaced only when this returns true, so a read that fails leaves them as they were.
+static bool read_app_times(EmuEnvState &emuenv, AppsListState &state) {
+    const auto time_path{ get_app_times_path(emuenv) };
+    std::error_code error;
+    const bool exists = fs::exists(time_path, error);
+    if (error) {
+        LOG_ERROR("Failed to inspect {}: {}", time_path, error.message());
+        return false;
+    }
+    if (!exists) {
+        state.app_times.clear();
+        return true;
     }
 
-    const auto time_child = doc.child("time");
-    if (time_child.child("user").empty())
-        return;
+    pugi::xml_document doc;
+    const auto result = doc.load_file(time_path.c_str());
+    if (!result) {
+        // The file is there but could not be read this time, which says nothing about its content
+        if (result.status == pugi::status_file_not_found || result.status == pugi::status_io_error || result.status == pugi::status_out_of_memory) {
+            LOG_ERROR("Failed to read {}: {}", time_path, result.description());
+            return false;
+        }
 
-    for (const auto &user : time_child) {
+        // Moved aside rather than deleted, so the records it still holds can be recovered by hand
+        const auto corrupted{ get_unused_corrupted_path(time_path, error) };
+        if (!error)
+            fs::rename(time_path, corrupted, error);
+        if (error) {
+            LOG_ERROR("time.xml is corrupted at {} and could not be moved aside, leaving it unchanged: {}", time_path, error.message());
+            return false;
+        }
+        LOG_ERROR("time.xml is corrupted at {}; moved it to {}.", time_path, corrupted);
+        state.app_times.clear();
+        return true;
+    }
+
+    std::map<std::string, std::vector<AppTime>> app_times;
+    for (const auto &user : doc.child("time").children("user")) {
         const std::string user_id = user.attribute("id").as_string();
         for (const auto &app : user) {
             AppTime t;
             t.app_path = app.text().as_string();
             t.last_time_used = app.attribute("last-time-used").as_llong();
             t.time_used = app.attribute("time-used").as_llong();
-            state.app_times[user_id].push_back(t);
+            app_times[user_id].push_back(t);
         }
     }
+    state.app_times = std::move(app_times);
+    return true;
 }
 
-void save_app_times(EmuEnvState &emuenv) {
+void load_app_times(EmuEnvState &emuenv) {
+    auto &state = emuenv.app.apps_list;
+    std::lock_guard<std::mutex> lock(state.mutex);
+    read_app_times(emuenv, state);
+}
+
+// The caller holds state.mutex. Writes the records in memory, so any change to them first reads
+// time.xml again: what memory holds may predate another instance's write or never have been loaded.
+static bool save_app_times(EmuEnvState &emuenv) {
     auto &state = emuenv.app.apps_list;
 
     pugi::xml_document doc;
@@ -535,49 +580,122 @@ void save_app_times(EmuEnvState &emuenv) {
         }
     }
 
-    const auto time_path{ emuenv.vita_fs_path / "ux0/user/time.xml" };
-    if (!doc.save_file(time_path.c_str()))
-        LOG_ERROR("Failed to write {}", time_path);
+    // Written next to the file then renamed over it, so an interrupted write never leaves a truncated time.xml.
+    // The temporary name is random so that instances sharing the Vita FS never write to or remove each other's.
+    const auto time_path{ get_app_times_path(emuenv) };
+    fs::path temporary{ time_path };
+    {
+        // Without trunc: libstdc++ can't open a file with binary, trunc and noreplace together
+        auto mode = std::ios::binary;
+#ifdef __SWITCH__
+        // There is only one instance, and std::random_device is not usable on Horizon
+        temporary += ".tmp";
+#else
+        std::random_device random;
+        temporary += fmt::format(".{:08x}{:08x}.tmp", random(), random());
+#ifdef __cpp_lib_ios_noreplace
+        mode |= std::ios::noreplace;
+#endif
+#endif
+        std::ofstream out(temporary, mode);
+        if (!out.is_open()) {
+            LOG_ERROR("Failed to create {}", temporary);
+            return false;
+        }
+        doc.save(out);
+        out.close();
+        if (out.fail()) {
+            LOG_ERROR("Failed to write {}", temporary);
+            std::error_code error;
+            fs::remove(temporary, error);
+            return false;
+        }
+    }
+
+    std::error_code error;
+#ifdef __SWITCH__
+    // Horizon refuses to rename over an existing file.
+    fs::remove(time_path, error);
+#endif
+    fs::rename(temporary, time_path, error);
+    if (error) {
+        LOG_ERROR("Failed to replace {}: {}", time_path, error.message());
+        fs::remove(temporary, error);
+        return false;
+    }
+    return true;
 }
 
 void update_last_time_app_used(EmuEnvState &emuenv, const std::string &app_path) {
     auto &state = emuenv.app.apps_list;
     std::lock_guard<std::mutex> lock(state.mutex);
 
+    // Kept apart from the records, so the time played is measured even when time.xml can't be read now
+    const auto now = std::time(nullptr);
+    state.session_starts[app_path] = now;
+
+    if (!read_app_times(emuenv, state))
+        return;
+
     const std::string &user_id = emuenv.io.user_id;
     auto it = find_app_time(state, user_id, app_path);
 
     if (it != state.app_times[user_id].end()) {
-        it->last_time_used = std::time(nullptr);
+        it->last_time_used = now;
     } else {
-        state.app_times[user_id].push_back({ app_path, std::time(nullptr), 0 });
+        state.app_times[user_id].push_back({ app_path, now, 0 });
     }
 
     save_app_times(emuenv);
+}
+
+void continue_app_session(EmuEnvState &emuenv, const std::string &app_path) {
+    auto &state = emuenv.app.apps_list;
+    std::lock_guard<std::mutex> lock(state.mutex);
+
+    // A launch that doesn't update the last time used (a LoadExec relaunch, or the live area of this app
+    // being open) continues the session already counted. One that has no session yet starts it now.
+    state.session_starts.try_emplace(app_path, std::time(nullptr));
 }
 
 void update_app_time_used(EmuEnvState &emuenv, const std::string &app_path) {
     auto &state = emuenv.app.apps_list;
     std::lock_guard<std::mutex> lock(state.mutex);
 
-    const std::string &user_id = emuenv.io.user_id;
-    auto it = find_app_time(state, user_id, app_path);
-
-    if (it == state.app_times[user_id].end()) {
-        LOG_WARN("No time record for '{}'; skipping.", app_path);
+    const auto session_start = state.session_starts.find(app_path);
+    if (session_start == state.session_starts.end()) {
+        LOG_WARN("No launch time for '{}'; skipping.", app_path);
         return;
     }
 
-    const auto now = std::time(nullptr);
-    it->time_used += now - it->last_time_used;
-    it->last_time_used = now;
+    // Left as it is when the records can't be read, so the next stop counts this time too
+    if (!read_app_times(emuenv, state))
+        return;
 
-    save_app_times(emuenv);
+    const auto now = std::time(nullptr);
+    const int64_t session_time = now > session_start->second ? now - session_start->second : 0;
+
+    const std::string &user_id = emuenv.io.user_id;
+    auto it = find_app_time(state, user_id, app_path);
+    if (it != state.app_times[user_id].end()) {
+        it->time_used += session_time;
+        it->last_time_used = now;
+    } else {
+        state.app_times[user_id].push_back({ app_path, now, session_time });
+    }
+
+    // A relaunch through LoadExec records no new launch time, so it counts on from here. Only once the
+    // time is saved, otherwise it would be lost the next time the records are read.
+    if (save_app_times(emuenv))
+        session_start->second = now;
 }
 
-void reset_last_time_app_used(EmuEnvState &emuenv, const std::string &app_path) {
+bool reset_last_time_app_used(EmuEnvState &emuenv, const std::string &app_path) {
     auto &state = emuenv.app.apps_list;
     std::lock_guard<std::mutex> lock(state.mutex);
+
+    if (!read_app_times(emuenv, state))
+        return false;
 
     const std::string &user_id = emuenv.io.user_id;
     auto it = find_app_time(state, user_id, app_path);
@@ -587,7 +705,7 @@ void reset_last_time_app_used(EmuEnvState &emuenv, const std::string &app_path) 
     else
         state.app_times[user_id].push_back({ app_path, 0, 0 });
 
-    save_app_times(emuenv);
+    return save_app_times(emuenv);
 }
 
 void delete_app(EmuEnvState &emuenv, const std::string &app_path) {
@@ -686,11 +804,13 @@ void delete_app(EmuEnvState &emuenv, const std::string &app_path) {
 
         std::erase_if(state.apps, [&](const AppEntry &app) { return app.path == app_path; });
 
-        for (auto &[user_id, times] : state.app_times) {
-            std::erase_if(times, [&](const AppTime &t) { return t.app_path == app_path; });
-        }
+        if (read_app_times(emuenv, state)) {
+            for (auto &[user_id, times] : state.app_times) {
+                std::erase_if(times, [&](const AppTime &t) { return t.app_path == app_path; });
+            }
 
-        save_app_times(emuenv);
+            save_app_times(emuenv);
+        }
     }
 
     save_apps_cache(emuenv);

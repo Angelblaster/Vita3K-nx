@@ -72,6 +72,21 @@ enum class ShortPredicate : uint8_t {
     NEGP0,
 };
 
+// Two-bit vector predicate used by VMAD2 and VDUAL: none, p0, !p0, pn.
+// Note that this differs from ShortPredicate (none, p0, p1, !p0).
+inline ExtPredicate short_vec_predicate_to_ext(const uint8_t pred) {
+    switch (pred & 0b11) {
+    case 1:
+        return ExtPredicate::P0;
+    case 2:
+        return ExtPredicate::NEGP0;
+    case 3:
+        return ExtPredicate::PN;
+    default:
+        return ExtPredicate::NONE;
+    }
+}
+
 inline ExtPredicate short_predicate_to_ext(ShortPredicate pred) {
     switch (pred) {
     case ShortPredicate::NONE:
@@ -216,6 +231,9 @@ enum class DataType : uint8_t {
 
 enum class SpecialCategory : uint8_t {
 };
+
+// words in the secondary attribute bank
+inline constexpr int REG_SA_COUNT = 32 * 4;
 
 enum class RegisterBank {
     TEMP,
@@ -391,7 +409,7 @@ struct AttributeInputSource {
     bool regformat;
 };
 
-// Non-zero for front-facing fragments.
+// Its bit 0 is set for back facing primitives (counter-clockwise in GXM)
 constexpr uint32_t GLOBAL_REG_FRONT_FACING = 16;
 
 struct LiteralInputSource {

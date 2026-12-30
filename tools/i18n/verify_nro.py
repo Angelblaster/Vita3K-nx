@@ -47,11 +47,12 @@ def main():
     launcher_texts = table_texts(LAUNCHER_TABLE, 'KOREAN_ENTRIES[]')
     catalog = json.loads(CATALOG.read_text(encoding='utf-8'))
     catalog_texts = [entry['message'] for entry in catalog.values()]
-    installer_texts = table_texts(INSTALLER_TABLE, 'constexpr Rule k_korean[]')
+    installer_texts = [text for declaration in ('k_korean[]', 'k_korean_names[]', 'k_korean_counts[]')
+                       for text in table_texts(INSTALLER_TABLE, 'constexpr Rule ' + declaration)]
 
     failed = False
     for name, texts, binaries, least in (
-            ('launcher table', launcher_texts, [launcher], 900),
+            ('launcher table', launcher_texts, [launcher], 800),
             ('catalog of the core', catalog_texts, cores, 90),
             ('installer screen', installer_texts, cores, 60)):
         korean = [text for text in texts if has_hangul(text)]

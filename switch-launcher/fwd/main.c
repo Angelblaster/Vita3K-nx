@@ -38,12 +38,7 @@ Result g_lastRet = 0;
 
 void NX_NORETURN nroEntrypointTrampoline(const ConfigEntry* entries, u64 handle, u64 entrypoint);
 
-// The manifest grants all four cores, but the process's initial thread is
-// created against the default core and every thread the payload spawns
-// inherits that mask. Widen it to whatever the kernel actually granted so the
-// emulator can place its vblank, audio and render work on core 3. Failure is
-// not fatal: the payload still runs on the cores it did get, and the launcher
-// reports the count it is really allowed.
+// The first thread starts with the default core only, and its threads inherit that: it gets every core that the process has.
 static void restoreMainThreadAffinity(void) {
     u64 core_mask = 0;
     if (R_SUCCEEDED(svcGetInfo(&core_mask, InfoType_CoreMask, CUR_PROCESS_HANDLE, 0)))
@@ -231,10 +226,7 @@ void NX_NORETURN loadNro(void) {
 
     memcpy((u8*)armGetTls() + 0x100, g_savedTls, 0x100);
 
-    // The sentinel means "leave the Application", whatever path accompanies it.
-    // Vita3K sends its own return path, which is not the default NRO; falling
-    // through to load that NRO fails with 0xD401 because Vita3K has already
-    // exercised JIT and alias mappings in this process.
+    // (Vita3K wants to leave, whatever the path says: another NRO can no longer be started after its JIT and alias mappings)
     if (!strcmp(g_nextArgv, EXIT_DETECTION_STR)) {
         selfExit();
     }
@@ -350,7 +342,12 @@ void NX_NORETURN loadNro(void) {
         }
 
         u64 bytes_read = 0;
-        rc = fsFileRead(&f, 0, start, g_heapSize, FsReadOption_None, &bytes_read);
+        // Only the program: the romfs behind it in the file, with the cores, is not needed here and takes seconds to read.
+        const u64 head_size = sizeof(*start) + sizeof(*header);
+        rc = fsFileRead(&f, 0, start, head_size, FsReadOption_None, &bytes_read);
+        if (R_SUCCEEDED(rc) && bytes_read == head_size && header->magic == NROHEADER_MAGIC &&
+            header->size >= head_size && header->size <= g_heapSize)
+            rc = fsFileRead(&f, 0, start, header->size, FsReadOption_None, &bytes_read);
         fsFileClose(&f);
         fsFsClose(&fs);
         if (R_FAILED(rc))

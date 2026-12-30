@@ -63,9 +63,11 @@ public:
     int repeat_multiplier[4];
 
     void do_texture_queries(const NonDependentTextureQueryCallInfos &texture_queries);
+    // Convert the sample of a texture that has_low_byte_halves
+    spv::Id to_low_byte(spv::Id sample, const SceGxmTextureFormat format);
     // extra1 is either lod or ddx, extra2 is ddy
     spv::Id do_fetch_texture(const spv::Id tex, const int texture_index, const int dim, const Coord &coord, const DataType dest_type, const int lod_mode,
-        const spv::Id extra1 = spv::NoResult, const spv::Id extra2 = spv::NoResult, const int gather4_comp = -1);
+        const spv::Id extra1 = spv::NoResult, const spv::Id extra2 = spv::NoResult, const int gather4_comp = -1, const bool full_precision = false);
 
     USSETranslatorVisitor() = delete;
     explicit USSETranslatorVisitor(spv::Builder &_b, USSERecompiler &_recompiler, const SceGxmProgram &program, const FeatureState &features,
@@ -216,6 +218,7 @@ private:
     }
 
     void reset_repeat_increase() {
+        m_smbo_active = false;
         for (int i = 0; i < 4; i++) {
             for (int j = 0; j < 17; j++) {
                 repeat_increase[i][j] = j;
@@ -231,6 +234,8 @@ private:
     static size_t dest_mask_to_comp_count(Imm4 dest_mask);
 
     bool m_second_program{ false };
+    // the offsets in repeat_increase come from SMBO, not from SMLSI
+    bool m_smbo_active{ false };
 
     // Track the first read and last write of o0's first word separately.
     bool m_output_written_declared{ false };
@@ -903,7 +908,7 @@ private:
     };
     std::vector<MovedHalf> moved_halves(const Operand &dest, const Operand &src, Imm4 dest_mask, int dest_offset, int src_offset);
 
-    spv::Id vtst_impl(Instruction inst, ExtPredicate pred, int zero_test, int sign_test, Imm4 load_mask, bool mask, spv::Id *alu_result = nullptr);
+    spv::Id vtst_impl(Instruction inst, ExtPredicate pred, int zero_test, int sign_test, bool test_crcomb_and, Imm4 load_mask, bool mask, spv::Id *alu_result = nullptr);
 
     // SPIR-V emitter
     spv::Builder &m_b;

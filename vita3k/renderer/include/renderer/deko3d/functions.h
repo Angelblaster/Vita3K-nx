@@ -37,8 +37,6 @@ void draw(DKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
 
 void mid_scene_flush(DKContext &context, const SceGxmNotification notification);
 void new_frame(DKContext &context);
-void signal_sync_object(DKState &state, SceGxmSyncObject *sync_object, uint32_t timestamp);
-void resolve_visibility(const MemState &mem, const VisibilityResolveRequest &request);
 
 void set_context(DKContext &context, MemState &mem, DKRenderTarget *rt, const FeatureState &features);
 void set_uniform_buffer(DKContext &context, MemState &mem, const ShaderProgram *program, const bool vertex_shader, const int block_num, const int size, Ptr<uint8_t> data);
@@ -46,7 +44,8 @@ void set_uniform_buffer(DKContext &context, MemState &mem, const ShaderProgram *
 void sync_clipping(DKContext &context);
 void refresh_viewport_and_clipping(DKContext &context);
 // records what changed of the viewport, scissor, stencil, depth bias and line width
-void flush_dynamic_state(DKContext &context, bool is_line_draw);
+// guard_band and units_per_pixel: see get_host_guard_band
+void flush_dynamic_state(DKContext &context, bool is_line_draw, float guard_band, float units_per_pixel);
 void sync_stencil_func(DKContext &context, const bool is_back);
 void sync_depth_bias(DKContext &context);
 void sync_point_line_width(DKContext &context, const bool is_front);

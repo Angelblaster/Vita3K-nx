@@ -16,7 +16,6 @@ add_library(
 	src/gl/texture_formats.cpp
 	src/gl/texture.cpp
 	src/gl/uniforms.cpp
-	src/gl/visibility.cpp
 
 	src/vulkan/allocator.cpp
 	src/vulkan/context.cpp
@@ -41,12 +40,16 @@ add_library(
 	src/texture/yuv.cpp
 
 	src/batch.cpp
+	src/color_store.cpp
+	src/completion.cpp
 	src/creation.cpp
 	src/overlap.cpp
 	src/renderer.cpp
 	src/scene.cpp
 	src/shaders.cpp
 	src/state_set.cpp
+	src/surface_layout.cpp
+	src/surface_tracking.cpp
 	src/sync.cpp
 	src/transfer.cpp
 )
@@ -65,6 +68,10 @@ if(SWITCH)
 		src/deko3d/mako_post.cpp
 		src/vulkan/lsfg.cpp
 	)
+	# Lossless Scaling 3.3's shaders and LSFG 4, for the Vulkan and the Deko3D frame generation
+	add_subdirectory("${CMAKE_SOURCE_DIR}/external/lsfg-shared" "${CMAKE_BINARY_DIR}/external/lsfg-shared")
+	target_include_directories(renderer PUBLIC "${CMAKE_SOURCE_DIR}/external/lsfg-shared/public")
+
 	set(LSFG_ROOT "${CMAKE_SOURCE_DIR}/external/lsfg-vk")
 	add_library(vita3k_switch_lsfg STATIC
 		"${LSFG_ROOT}/bridge/lsfg_bridge.cpp"
@@ -95,6 +102,7 @@ if(SWITCH)
 		"${LSFG_ROOT}/lsfg-vk-backend/src/shaderchains/gamma0.cpp"
 		"${LSFG_ROOT}/lsfg-vk-backend/src/shaderchains/gamma1.cpp"
 		"${LSFG_ROOT}/lsfg-vk-backend/src/shaderchains/generate.cpp"
+		"${LSFG_ROOT}/lsfg-vk-backend/src/shaderchains/lsfg4.cpp"
 		"${LSFG_ROOT}/lsfg-vk-backend/src/shaderchains/mipmaps.cpp"
 	)
 	target_include_directories(vita3k_switch_lsfg PUBLIC
@@ -113,7 +121,7 @@ if(SWITCH)
 		# namespace once the Switch executable is merged by LTO.
 		vk=lsfg_internal_vk
 	)
-	target_link_libraries(vita3k_switch_lsfg PRIVATE vulkan)
+	target_link_libraries(vita3k_switch_lsfg PRIVATE lsfg-shared vulkan)
 	target_link_libraries(renderer PRIVATE vita3k_switch_lsfg)
 
 	# deko3d on the Switch, drako3d on the Switch 2 (cmake/switch_deko3d.cmake)
@@ -179,10 +187,16 @@ if(TRACY_ENABLE_ON_CORE_COMPONENTS)
 endif()
 
 if(NOT ANDROID AND NOT SWITCH)
-    add_executable(renderer-format-tests tests/packed_formats.cpp)
-    target_include_directories(renderer-format-tests PRIVATE include)
-    add_test(NAME renderer-formats COMMAND renderer-format-tests)
-    add_executable(renderer-readback-tests tests/readback_rows.cpp)
-    target_include_directories(renderer-readback-tests PRIVATE include)
-    add_test(NAME renderer-readback COMMAND renderer-readback-tests)
+	add_executable(
+		renderer-tests
+		tests/color_store_tests.cpp
+		tests/surface_layout_tests.cpp
+	)
+
+	target_link_libraries(renderer-tests PRIVATE renderer googletest)
+	add_test(NAME renderer COMMAND renderer-tests)
+
+	add_executable(renderer-readback-tests tests/readback_rows.cpp)
+	target_include_directories(renderer-readback-tests PRIVATE include)
+	add_test(NAME renderer-readback COMMAND renderer-readback-tests)
 endif()

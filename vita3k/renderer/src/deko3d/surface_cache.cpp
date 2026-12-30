@@ -19,7 +19,10 @@
 
 #include <renderer/deko3d/state.h>
 
+#include <renderer/color_store.h>
 #include <renderer/functions.h>
+#include <renderer/surface_layout.h>
+#include <renderer/surface_tracking.h>
 #include <renderer/texture/guest_surface.h>
 
 #include <gxm/functions.h>
@@ -33,10 +36,6 @@
 #include <bit>
 #include <cmath>
 
-extern "C" {
-#include <libswscale/swscale.h>
-}
-
 namespace renderer::deko3d {
 
 // surfaces drawn at least this often are not checked for guest writes
@@ -48,10 +47,6 @@ static bool is_rgba8(DkImageFormat format) {
     return format == DkImageFormat_RGBA8_Unorm || format == DkImageFormat_RGBA8_Unorm_sRGB;
 }
 
-static bool surface_is_repacked_u4u4u4u4(const ColorSurfaceCacheInfo &surface) {
-    return surface.format == SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4 && is_rgba8(surface.texture.format);
-}
-
 static uint64_t hash_synced_surface(const MemState &mem, const ColorSurfaceCacheInfo &info) {
     const uint8_t *bytes = info.data.cast<const uint8_t>().get(mem);
     if (!bytes || info.total_bytes == 0)
@@ -59,15 +54,9 @@ static uint64_t hash_synced_surface(const MemState &mem, const ColorSurfaceCache
     return change_hash(bytes, info.total_bytes);
 }
 
-ColorSurfaceCacheInfo::~ColorSurfaceCacheInfo() {
-    sws_freeContext(sws_context);
-}
-
 DKSurfaceCache::DKSurfaceCache(DKState &state)
     : state(state) {
-    // Plants vs. Zombies draws a bank of icons at startup and samples them much later.
-    // Allow another 64 small color surfaces without doubling the number of large targets.
-    color_surface_queue.init(2 * max_surfaces_allowed);
+    color_surface_queue.init(max_surfaces_allowed + max_small_surfaces);
     ds_surface_queue.init(max_surfaces_allowed);
 }
 
@@ -125,8 +114,7 @@ void DKState::bind_word_copy(const Image &destination, const uint32_t mip, const
 
     const DkShader *const shaders[2] = { &shader_cache.word_copy_vertex.handle, &fragment };
     dkCmdBufBindShaders(cmd, DkStageFlag_GraphicsMask, shaders, 2);
-    const uint32_t clip_words[2] = { METHOD_USER_CLIP_ENABLE, 0 };
-    dkCmdBufReplayCmds(cmd, clip_words, 2);
+    dkCmdBufSetClipDistances(cmd, 0, 0);
 }
 
 void DKSurfaceCache::copy_word(ColorSurfaceCacheInfo &info, const Image &destination, const uint32_t word) {
@@ -331,7 +319,7 @@ void DKSurfaceCache::arm_write_watch(MemState &mem, ColorSurfaceCacheInfo &info)
             }
             return true;
         },
-        &info.write_watch_id);
+        {}, &info.write_watch_id);
 }
 
 bool DKSurfaceCache::consume_write_watch(ColorSurfaceCacheInfo &info) {
@@ -377,7 +365,7 @@ void DKSurfaceCache::disarm_write_watch(ColorSurfaceCacheInfo &info, MemState *m
         if (mem)
             prepare_guest_write(*mem, start, end - start);
         else if (state.mem && id != 0)
-            remove_protect(*state.mem, start, id);
+            remove_protect_by_id(*state.mem, start, id);
     }
 }
 #endif
@@ -385,17 +373,18 @@ void DKSurfaceCache::disarm_write_watch(ColorSurfaceCacheInfo &info, MemState *m
 bool DKSurfaceCache::check_synced_surface_dirty(const MemState &mem, ColorSurfaceCacheInfo &info, const uint64_t scene_timestamp) {
     if (info.dirty)
         return true;
+    if (info.hash_checked_scene == scene_timestamp)
+        return false;
 
-    bool hash_valid = false;
-    uint64_t expected_hash = 0;
-    {
+    const auto get_synced_hash = [&]() {
         const std::lock_guard<std::mutex> lock(post_sync_mutex);
-        hash_valid = info.synced_hash_valid;
-        expected_hash = info.synced_hash;
-    }
-    if (hash_valid && info.hash_checked_scene != scene_timestamp) {
+        return info.synced_hash_valid ? std::optional(info.synced_hash) : std::nullopt;
+    };
+    const std::optional<uint64_t> synced_hash = get_synced_hash();
+    if (synced_hash) {
         info.hash_checked_scene = scene_timestamp;
-        if (hash_synced_surface(mem, info) != expected_hash)
+        // the completion thread can have begun to write the surface back again
+        if (hash_synced_surface(mem, info) != *synced_hash && get_synced_hash() == synced_hash)
             info.dirty = true;
     }
     return info.dirty;
@@ -445,16 +434,15 @@ void DKSurfaceCache::destroy_surface(DepthStencilSurfaceCacheInfo &info) {
         pending_ds_scene = nullptr;
 
     for (auto &read_only : info.read_surfaces) {
-        release_slot(read_only.depth_slot);
-        release_slot(read_only.stencil_slot);
+        for (const DepthStencilView &view : read_only.views)
+            release_slot(view.slot);
         state.destroy_image(read_only.image);
     }
     info.read_surfaces.clear();
 
-    release_slot(info.depth_slot);
-    release_slot(info.stencil_slot);
-    info.depth_slot = BLANK_IMAGE_SLOT;
-    info.stencil_slot = BLANK_IMAGE_SLOT;
+    for (const DepthStencilView &view : info.views)
+        release_slot(view.slot);
+    info.views.clear();
 
     state.destroy_image(info.texture);
 }
@@ -496,8 +484,7 @@ void DKSurfaceCache::cleanup() {
         for (auto &read_surface : info.read_surfaces)
             free_image(read_surface.image);
         info.read_surfaces.clear();
-        info.depth_slot = BLANK_IMAGE_SLOT;
-        info.stencil_slot = BLANK_IMAGE_SLOT;
+        info.views.clear();
         free_image(info.texture);
     }
 
@@ -505,11 +492,11 @@ void DKSurfaceCache::cleanup() {
         free_image(cube.texture);
     cube_surfaces.clear();
 
+    typeless_buffer.destroy();
     color_address_lookup.clear();
     phase_view_surfaces.clear();
     depth_address_lookup.clear();
     stencil_address_lookup.clear();
-    cpu_surfaces_changed.clear();
     transfer_pixels.clear();
     transfer_source_image = nullptr;
     transfer_source_scene = ~0ULL;
@@ -597,7 +584,7 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
     overlap = (overlap && (ite->first + ite->second->total_bytes) > address);
 
     const SceGxmColorBaseFormat base_format = gxm::get_base_format(color->colorFormat);
-    DkImageFormat dk_format = color::translate_surface_format(base_format);
+    DkImageFormat dk_format = color::translate_surface_format(color->colorFormat);
     if (dk_format == DkImageFormat_None)
         dk_format = DkImageFormat_RGBA8_Unorm;
 
@@ -639,6 +626,9 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         return result;
     };
 
+    // the image that a larger one replaces
+    Image old_image{};
+
     if (overlap) {
         ColorSurfaceCacheInfo &info = *ite->second;
 
@@ -655,10 +645,17 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         bool surface_stat_changed = false;
 
         if (ite->first == address)
-            surface_stat_changed = surface_extent_changed || info.width < width || base_format != info.format;
+            surface_stat_changed = surface_extent_changed || info.width < width || base_format != info.format
+                || get_image_format(color->colorFormat) != get_image_format(info.guest_format);
 
         const bool invalidated = cache_probably_freed || surface_stat_changed || !addr_in_range_of_cache;
         if (invalidated) {
+            // The first columns and rows can be at the same places in the image that replaces it
+            if (ite->first == address && info.guest_format == color->colorFormat && info.tiling == tiling && tiling != SurfaceTiling::Swizzled
+                && bytes_per_stride == info.stride_bytes && !info.dirty && transfer_source_image != &info.texture) {
+                old_image = info.texture;
+                info.texture = {};
+            }
             destroy_surface(info);
             info.data = Ptr<void>(0);
             color_address_lookup.erase(ite);
@@ -668,6 +665,9 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
             info.bound_width = static_cast<uint16_t>(std::min<uint32_t>(original_width, info.original_width));
             info.bound_height = static_cast<uint16_t>(std::min<uint32_t>(original_height, info.original_height));
             update_rendered_extent(info);
+            // The draws of the scene use its component order
+            info.guest_format = color->colorFormat;
+            info.swizzle = color::translate_swizzle(color->colorFormat);
 
             bool guest_modified = info.dirty;
             if (!guest_modified && (!drawn_recently || info.total_bytes <= MAX_COMPARED_SIZE))
@@ -684,8 +684,7 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
 #ifdef VITA3K_IDENTITY_MEMORY
                 (void)consume_write_watch(info);
 #endif
-                if (std::ranges::find(cpu_surfaces_changed, info.data.address()) != cpu_surfaces_changed.end())
-                    state.drain_request_queue(true);
+                finish_writes_to(state, mem, info.data.address(), info.data.address() + info.total_bytes);
                 const uint32_t guest_size = guest_content_size(mem, info);
                 if (guest_size && load_guest_content(mem, info, { 0, 0, info.original_width, info.original_height })) {
                     if (guest_size <= MAX_COMPARED_SIZE) {
@@ -723,24 +722,30 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
         }
     }
 
-    // The extra slots are for small RGBA images only. On a miss for a larger
-    // target, reuse the oldest large one if all the regular slots are in use.
-    const auto small = [](SceGxmColorBaseFormat format, uint32_t w, uint32_t h, uint32_t bytes) {
-        return format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8 && w <= 256 && h <= 256 && bytes <= KiB(64);
+    // Small and large surfaces have their own number of slots, so that one kind never replaces the other
+    const auto is_small = [](uint32_t w, uint32_t h, uint32_t bytes) {
+        return w <= 256 && h <= 256 && bytes <= KiB(64);
     };
     ColorSurfaceCacheInfo *victim = color_surface_queue.get_lru();
-    if (color_address_lookup.size() >= max_surfaces_allowed && !small(base_format, width, height, total_surface_size)) {
-        uint32_t large_count = 0;
+    const bool is_added_small = is_small(width, height, total_surface_size);
+    const uint32_t slots = is_added_small ? max_small_surfaces : max_surfaces_allowed;
+    if (victim->texture || color_address_lookup.size() >= slots) {
+        ColorSurfaceCacheInfo *unused = nullptr;
+        ColorSurfaceCacheInfo *oldest = nullptr;
+        uint32_t used = 0;
+        // from the last one that was drawn to the oldest
         auto *item = color_surface_queue.head;
         do {
             auto &cached = item->content;
-            if (cached.texture && !small(cached.format, cached.width, cached.height, cached.total_bytes)
-                && ++large_count == max_surfaces_allowed) {
-                victim = &cached;
-                break;
+            if (!cached.texture) {
+                unused = &cached;
+            } else if (is_small(cached.width, cached.height, cached.total_bytes) == is_added_small) {
+                used++;
+                oldest = &cached;
             }
             item = item->next;
         } while (item != color_surface_queue.head);
+        victim = used < slots && unused ? unused : oldest;
     }
     ColorSurfaceCacheInfo &info_added = *victim;
     if (info_added.texture)
@@ -772,6 +777,7 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
     info_added.data = color->data;
     info_added.total_bytes = total_surface_size;
     info_added.format = base_format;
+    info_added.guest_format = color->colorFormat;
     info_added.tiling = tiling;
     // only remember the swizzle here, it will be useful if we get to present or sample from this image with a different swizzle
     info_added.swizzle = color::translate_swizzle(color->colorFormat);
@@ -811,22 +817,39 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_color_surface_for_framebuffer(Mem
                 info_added.guest_content.assign(bytes, bytes + guest_size);
                 info_added.guest_content_frame = state.frame_timestamp;
             }
+        } else if (old_image && old_image.format == image.format) {
+            const DkImageView old_view = old_image.view();
+            const DkImageView view = image.view();
+            const DkImageRect kept{ 0, 0, 0, std::min(old_image.width, image.width), std::min(old_image.height, image.height), 1 };
+            state.pre_copy_barrier();
+            dkCmdBufCopyImage(state.pre_cmd, &old_view, &kept, &view, &kept, 0);
         }
+        state.destroy_image(old_image);
 #ifdef VITA3K_IDENTITY_MEMORY
         if (!drawn_recently)
             arm_write_watch(mem, info_added);
 #endif
     } else {
         // out of memory: the scene is drawn in the image of the render target, and lost
+        state.destroy_image(old_image);
         color_address_lookup.erase(address);
         info_added.data = Ptr<void>(0);
         last_written_surface = nullptr;
-        return { &target->color, target->color.format, target->color.slot };
+        return get_target_color();
     }
 
     last_written_surface = &info_added;
 
     return view_of(info_added);
+}
+
+bool DKSurfaceCache::reserve_typeless_buffer(const uint32_t size) {
+    if (typeless_buffer && typeless_buffer.size >= size)
+        return true;
+    if (typeless_buffer)
+        state.defer([old_buffer = typeless_buffer]() mutable { old_buffer.destroy(); });
+    typeless_buffer = {};
+    return typeless_buffer.create(state.device, size, DkMemBlockFlags_GpuCached);
 }
 
 static DkImageFormat unsigned_sibling(DkImageFormat format) {
@@ -928,7 +951,8 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
         return std::nullopt;
 
     const Swizzle swizzle = texture::translate_swizzle(gxm::get_format(texture));
-    DkImageFormat dk_format = color::translate_surface_format(base_format);
+    const SceGxmColorFormat requested_format = base_format == info.format ? info.guest_format : static_cast<SceGxmColorFormat>(base_format);
+    DkImageFormat dk_format = color::translate_surface_format(requested_format);
     if (dk_format == DkImageFormat_None)
         return std::nullopt;
 
@@ -940,10 +964,8 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
             LOG_WARN_ONCE("Trying to use gamma correction with a non-compatible format");
     }
 
-    const bool expanded_rgba4 = info.format == SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4 || base_format == SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4;
-    if ((base_format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8 || info.format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8
-            || expanded_rgba4)
-        && base_format != info.format)
+    if (base_format != info.format
+        && (get_host_pixels(info.guest_format, info.texture.format) != HostPixels::Guest || get_host_pixels(requested_format, dk_format) != HostPixels::Guest))
         // Expanded surfaces cannot be reinterpreted as a different guest format.
         return std::nullopt;
 
@@ -961,11 +983,6 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
         return std::nullopt;
 
     if (std::max(bytes_per_pixel_requested, bytes_per_pixel_in_store) % std::min(bytes_per_pixel_requested, bytes_per_pixel_in_store) != 0)
-        return std::nullopt;
-
-    // a surface whose texels do not have the size of the guest's can only be read with its own format
-    if (base_format != info.format
-        && (get_bytes_per_block(info.texture.format) != bytes_per_pixel_in_store || get_bytes_per_block(dk_format) != bytes_per_pixel_requested))
         return std::nullopt;
 
     // Unsigned sampling preserves distinct F16 byte patterns that SNORM would merge.
@@ -1035,6 +1052,9 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
 
     const bool is_same_image = context->current_color_image == &info.texture;
 
+    // An image with more components than the format has ones that the texture must not show
+    const bool other_components = swizzle != info.swizzle || get_image_format(info.guest_format) != info.format
+        || (swizzle[3] == DkImageSwizzle_One && get_component_count(info.texture.format) == 4);
     const auto sample_whole_surface = [&](bool use_alternate, const Swizzle &mapping) -> TextureLookupResult {
         if (!use_alternate)
             return { info.texture.slot, info.texture.format };
@@ -1051,20 +1071,29 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
         };
 
         // use the other view with the correct swizzle / gamma correction if anything differs
-        const bool use_alternate = dk_format != info.texture.format || swizzle != info.swizzle;
+        const bool use_alternate = dk_format != info.texture.format || other_components;
         TextureLookupResult result = sample_whole_surface(use_alternate, color_to_texture_swizzle(info.swizzle, swizzle));
         result.format = info.texture.format;
         return result;
     }
 
     if (!is_same_image && start_sourced_line == 0 && start_x == 0 && info.width == width && info.height == height && info.format == base_format) {
-        const bool use_alternate = swizzle != info.swizzle || dk_format != info.texture.format;
+        const bool use_alternate = other_components || dk_format != info.texture.format;
         return sample_whole_surface(use_alternate, color_to_texture_swizzle(info.swizzle, swizzle));
     }
 
     // a part of the surface, another format or the target of the scene: read a copy made before the draws
     std::vector<CastedTexture> &casted_vec = info.casted_textures;
     CastedTexture *casted = nullptr;
+
+    // find the swizzle we need to apply
+    Swizzle resulting_swizzle = swizzle;
+    // Only take into consideration the current swizzle when it makes sense
+    // (Not perfect but better than doing this all the time)
+    if (raw_bits_cast)
+        resulting_swizzle = rgba_mapping;
+    else if (!is_typeless_cast && get_component_count(info.texture.format) == get_component_count(dk_format))
+        resulting_swizzle = color_to_texture_swizzle(info.swizzle, swizzle);
 
     // the opposite-gamma view shares the bytes of the copy
     const auto cast_lookup = [&](const CastedTexture &cast) {
@@ -1082,7 +1111,7 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
 
     for (CastedTexture &cast : casted_vec) {
         if (cast.cropped_height == height && cast.cropped_width == width && cast.cropped_y == start_sourced_line && cast.cropped_x == start_x
-            && cast.format == base_format && cast.texture.format == cast_view_format) {
+            && cast.format == base_format && cast.texture.format == cast_view_format && cast.swizzle == resulting_swizzle) {
             casted = &cast;
             if (casted->is_word_copy != is_word_copy) {
                 // made before the game read the second half
@@ -1093,8 +1122,8 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
                 casted = nullptr;
                 break;
             }
-            if (casted->scene_timestamp == scene_timestamp)
-                // already copied for this scene, don't do it again
+            if (casted->scene_timestamp == scene_timestamp || (casted->scene_timestamp != 0 && casted->written_scene == info.written_scene))
+                // already copied for this scene, or since the surface was last drawn to
                 return cast_lookup(*casted);
             break;
         }
@@ -1109,6 +1138,7 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
         casted->cropped_width = width;
         casted->cropped_height = height;
         casted->format = base_format;
+        casted->swizzle = resulting_swizzle;
         casted->is_word_copy = is_word_copy;
 
         // Cropped casts use native dimensions to match guest UVs; full-width reads stay upscaled.
@@ -1122,20 +1152,6 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
             cast_width = info.width;
             cast_height = info.height;
         }
-
-        // find the swizzle we need to apply
-        const uint32_t components_in_store = get_component_count(info.texture.format);
-        const uint32_t components_requested = get_component_count(dk_format);
-        Swizzle resulting_swizzle;
-        // Only take into consideration the current swizzle when it makes sense
-        // (Not perfect but better than doing this all the time)
-        if (!is_typeless_cast && components_in_store == components_requested)
-            resulting_swizzle = color_to_texture_swizzle(info.swizzle, swizzle);
-        else
-            resulting_swizzle = swizzle;
-
-        if (raw_bits_cast)
-            resulting_swizzle = rgba_mapping;
 
         uint32_t flags = 0;
         if (can_blit(cast_view_format))
@@ -1157,6 +1173,8 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
     }
 
     casted->scene_timestamp = scene_timestamp;
+    // the scene can still draw to its target
+    casted->written_scene = is_same_image ? 0 : info.written_scene;
 
     const DkCmdBuf cmd = state.pre_cmd;
     const DkImageView src_view = info.texture.view();
@@ -1221,24 +1239,26 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_tex
     } else {
         LOG_INFO_ONCE("Game is doing typeless copies");
         // the rows go through a buffer, to be read again with the other texel size
-        const uint32_t row_bytes = static_cast<uint32_t>(info.stride_bytes * state.res_multiplier);
+        // whole texels of both sizes, also at scales like 0.75x
+        const uint32_t row_bytes = align(static_cast<uint32_t>((info.stride_bytes / bytes_per_pixel_in_store) * state.res_multiplier) * bytes_per_pixel_in_store,
+            std::max(bytes_per_pixel_requested, bytes_per_pixel_in_store));
         const uint32_t copy_h = std::min<uint32_t>(height, info.height - start_sourced_line);
         const uint32_t start_bytes = start_x * bytes_per_pixel_requested;
         const uint32_t store_row_bytes = info.width * bytes_per_pixel_in_store;
         const uint32_t copy_w = std::min<uint32_t>({ width, casted->texture.width,
             start_bytes < row_bytes ? (row_bytes - start_bytes) / bytes_per_pixel_requested : 0 });
 
-        DkGpuAddr buffer;
         if (store_row_bytes > row_bytes || copy_w == 0 || copy_h == 0
-            || !state.rings[RING_STAGING].allocate(row_bytes * copy_h + start_bytes, buffer)) {
+            || !reserve_typeless_buffer(row_bytes * copy_h + start_bytes)) {
             LOG_ERROR_ONCE("A typeless copy of a surface could not be made");
+            casted->written_scene = 0;
         } else {
             state.pre_copy_barrier();
-            const DkCopyBuf rows{ buffer, row_bytes, 0 };
+            const DkCopyBuf rows{ typeless_buffer.gpu, row_bytes, 0 };
             const DkImageRect src_rect{ 0, start_sourced_line, 0, info.width, copy_h, 1 };
             dkCmdBufCopyImageToBuffer(cmd, &src_view, &src_rect, &rows, 0);
 
-            const DkCopyBuf words{ buffer + start_bytes, row_bytes, 0 };
+            const DkCopyBuf words{ typeless_buffer.gpu + start_bytes, row_bytes, 0 };
             const DkImageRect dst_rect{ 0, 0, 0, copy_w, copy_h, 1 };
             dkCmdBufCopyBufferToImage(cmd, &words, &dst_view, &dst_rect, 0);
         }
@@ -1375,8 +1395,8 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_color_surface_as_cub
             if (state.mem && base_format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8 && texel_bytes == 4
                 && is_valid_addr_range_size(*state.mem, face_addr, src_bytes)) {
                 std::vector<uint8_t> linear(size_t(layout_w) * layout_h * 4);
-                renderer::texture::swizzled_texture_to_linear_texture(linear.data(), Ptr<const uint8_t>(face_addr).get(*state.mem),
-                    static_cast<uint16_t>(layout_w), static_cast<uint16_t>(layout_h), 32);
+                layout::to_linear({ layout::Type::Swizzled, layout_w, layout_h, layout_w, 4 }, Ptr<const uint8_t>(face_addr).get(*state.mem),
+                    linear.data(), layout_w * 4, { 0, 0, layout_w, layout_h });
                 const uint32_t row_bytes = original_width * 4;
                 const uint32_t upload_bytes = row_bytes * original_height;
                 DkGpuAddr staging_addr;
@@ -1474,6 +1494,34 @@ void DKSurfaceCache::resolve_ds_scene_end(bool scene_wrote_depth) {
     pending_ds_scene = nullptr;
 }
 
+void DKSurfaceCache::set_stencil_address(DepthStencilSurfaceCacheInfo &info, const Ptr<void> stencil_data) {
+    if (const auto it = stencil_address_lookup.find(info.surface.stencil_data.address()); it != stencil_address_lookup.end() && it->second == &info)
+        stencil_address_lookup.erase(it);
+    info.surface.stencil_data = stencil_data;
+    if (!stencil_data)
+        return;
+    const auto [it, is_new] = stencil_address_lookup.try_emplace(stencil_data.address(), &info);
+    if (!is_new) {
+        it->second->surface.stencil_data.reset();
+        it->second = &info;
+    }
+}
+
+uint32_t DKSurfaceCache::retrieve_depth_stencil_view(const Image &image, std::vector<DepthStencilView> &views, const DkDsSource source, const Swizzle &mapping) {
+    for (const DepthStencilView &view : views) {
+        if (view.source == source && view.mapping == mapping)
+            return view.slot;
+    }
+
+    DkImageView view = image.view();
+    view.dsSource = source;
+    std::copy(mapping.begin(), mapping.end(), view.swizzle);
+    const uint32_t slot = state.allocate_image_slot(view);
+    if (slot != BLANK_IMAGE_SLOT)
+        views.push_back({ slot, source, mapping });
+    return slot;
+}
+
 SurfaceRetrieveResult DKSurfaceCache::retrieve_depth_stencil_for_framebuffer(SceGxmDepthStencilSurface *depth_stencil, const uint32_t width, const uint32_t height) {
     // when writing we use the render target size which is already upscaled
     int32_t memory_width = static_cast<int32_t>(width / state.res_multiplier);
@@ -1515,6 +1563,10 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
             || cached_info->stride_samples != depth_stencil->get_stride()
             || cached_info->tiling != tiling;
 
+        // The same depth can come with stencil at another address
+        if (!need_remake && !is_stencil_only && cached_info->surface.stencil_data != depth_stencil->stencil_data)
+            set_stencil_address(*cached_info, depth_stencil->stencil_data);
+
         // depth images are not scaled: a scene with another sample rate reads the first texels
         if (!need_remake)
             return { &cached_info->texture, cached_info->texture.format };
@@ -1526,8 +1578,7 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
     // erase it if it was used previously
     if (cached_info->surface.depth_data)
         depth_address_lookup.erase(cached_info->surface.depth_data.address());
-    if (cached_info->surface.stencil_data)
-        stencil_address_lookup.erase(cached_info->surface.stencil_data.address());
+    set_stencil_address(*cached_info, {});
     if (cached_info->texture)
         destroy_surface(*cached_info);
 
@@ -1535,8 +1586,7 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
     ds_surface_queue.set_as_mru(cached_info);
     if (depth_stencil->depth_data)
         depth_address_lookup[depth_stencil->depth_data.address()] = cached_info;
-    if (depth_stencil->stencil_data)
-        stencil_address_lookup[depth_stencil->stencil_data.address()] = cached_info;
+    set_stencil_address(*cached_info, depth_stencil->stencil_data);
 
     cached_info->surface = *depth_stencil;
     cached_info->memory_width = memory_width;
@@ -1569,7 +1619,7 @@ SurfaceRetrieveResult DKSurfaceCache::retrieve_depth_stencil_for_framebuffer(Sce
         if (depth_stencil->stencil_data)
             stencil_address_lookup.erase(depth_stencil->stencil_data.address());
         cached_info->surface = {};
-        return { &target->depthstencil, target->depthstencil.format };
+        return { target->get_depthstencil() };
     }
     clear_depth_stencil_image(image);
 
@@ -1734,20 +1784,14 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_depth_stencil_as_tex
         && delta_col_samples == 0
         && delta_row_samples == 0;
 
-    const auto ds_slot = [&](const Image &image, uint32_t &slot) {
-        if (slot == BLANK_IMAGE_SLOT) {
-            DkImageView view = image.view();
-            view.dsSource = is_stencil ? DkDsSource_Stencil : DkDsSource_Depth;
-            slot = state.allocate_image_slot(view);
-        }
-        return slot;
-    };
+    const DkDsSource ds_source = is_stencil ? DkDsSource_Stencil : DkDsSource_Depth;
+    const Swizzle mapping = texture::translate_swizzle(gxm::get_format(texture));
 
     // Sub-regions of a depth/stencil surface (e.g. cascaded shadow map atlases)
     // cannot use texture viewports: hardware edge clamping would clamp to the
     // whole surface instead of the sub-region and bleed across cascades.
     if (!reading_ds_attachment && same_dimension) {
-        return TextureLookupResult{ ds_slot(cached_info.texture, is_stencil ? cached_info.stencil_slot : cached_info.depth_slot), cached_info.texture.format };
+        return TextureLookupResult{ retrieve_depth_stencil_view(cached_info.texture, cached_info.views, ds_source, mapping), cached_info.texture.format };
     }
 
     if (width == 0 || height == 0)
@@ -1770,13 +1814,13 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_depth_stencil_as_tex
         created.scene_timestamp = 0;
         created.delta_col = delta_col_samples;
         created.delta_row = delta_row_samples;
-        if (!state.create_image(created.image, cached_info.texture.format, width, height, 0))
+        if (!state.create_image(created.image, cached_info.texture.format, width, height, DkImageFlags_UsageRender))
             return std::nullopt;
         cached_info.read_surfaces.push_back(created);
         read_only = &cached_info.read_surfaces.back();
     }
 
-    const TextureLookupResult result{ ds_slot(read_only->image, is_stencil ? read_only->stencil_slot : read_only->depth_slot), read_only->image.format };
+    const TextureLookupResult result{ retrieve_depth_stencil_view(read_only->image, read_only->views, ds_source, mapping), read_only->image.format };
 
     // copy the depth stencil only once per scene
     if (read_only->scene_timestamp == context->scene_timestamp)
@@ -1790,6 +1834,9 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_depth_stencil_as_tex
 
     const uint32_t copy_width = std::min(width, cached_info.texture.width - delta_col_samples);
     const uint32_t copy_height = std::min(height, cached_info.texture.height - delta_row_samples);
+    // The texture can go past the image
+    if (copy_width < width || copy_height < height)
+        clear_depth_stencil_image(read_only->image);
     const DkImageView src_view = cached_info.texture.view();
     const DkImageView dst_view = read_only->image.view();
     const DkImageRect src_rect{ delta_col_samples, delta_row_samples, 0, copy_width, copy_height, 1 };
@@ -1798,6 +1845,12 @@ std::optional<TextureLookupResult> DKSurfaceCache::retrieve_depth_stencil_as_tex
     dkCmdBufCopyImage(state.pre_cmd, &src_view, &src_rect, &dst_view, &dst_rect, 0);
 
     return result;
+}
+
+SurfaceRetrieveResult DKSurfaceCache::get_target_color() {
+    Image *const color = target->get_color();
+    Image &image = color ? *color : state.blank_image;
+    return { &image, image.format, image.slot };
 }
 
 void DKSurfaceCache::retrieve_scene_targets(MemState &mem, SceGxmColorSurface *color, SceGxmDepthStencilSurface *depth_stencil,
@@ -1809,16 +1862,20 @@ void DKSurfaceCache::retrieve_scene_targets(MemState &mem, SceGxmColorSurface *c
         color_result = retrieve_color_surface_for_framebuffer(mem, color);
     } else {
         last_written_surface = nullptr;
-        color_result = { &target->color, target->color.format, target->color.slot };
+        color_result = get_target_color();
     }
 
     if (depth_stencil)
         ds_result = retrieve_depth_stencil_for_framebuffer(depth_stencil, target->width, target->height);
     else
-        ds_result = { &target->depthstencil, target->depthstencil.format };
+        ds_result = { target->get_depthstencil() };
 
-    width = std::min(color_result.image->width, ds_result.image->width);
-    height = std::min(color_result.image->height, ds_result.image->height);
+    width = color_result.image->width;
+    height = color_result.image->height;
+    if (ds_result.image) {
+        width = std::min(width, ds_result.image->width);
+        height = std::min(height, ds_result.image->height);
+    }
 }
 
 } // namespace renderer::deko3d

@@ -15,6 +15,7 @@
 // with this program; if not, write to the Free Software Foundation, Inc.,
 // 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 
+#include <renderer/functions.h>
 #include <renderer/vulkan/functions.h>
 #include <renderer/vulkan/vertex_input.h>
 
@@ -23,6 +24,7 @@
 #include <cmath>
 
 #include <gxm/functions.h>
+#include <renderer/surface_tracking.h>
 #include <renderer/vulkan/gxm_to_vulkan.h>
 #ifdef __APPLE__
 #include <renderer/vulkan/triangle_fan.h>
@@ -41,6 +43,15 @@ extern std::atomic<uint64_t> g_vk_ordered_primitives;
 #endif
 
 static void record_draw_rect(VKContext &context) {
+    // The draw can reach past the viewport, in the guard band
+    const vk::Rect2D &drawn = context.scissor_set;
+    if (drawn.extent.width && drawn.extent.height) {
+        context.draw_rect_x0 = std::min(context.draw_rect_x0, drawn.offset.x);
+        context.draw_rect_y0 = std::min(context.draw_rect_y0, drawn.offset.y);
+        context.draw_rect_x1 = std::max(context.draw_rect_x1, drawn.offset.x + static_cast<int32_t>(drawn.extent.width));
+        context.draw_rect_y1 = std::max(context.draw_rect_y1, drawn.offset.y + static_cast<int32_t>(drawn.extent.height));
+    }
+
     const float vx1f = context.viewport.x + context.viewport.width;
     const float vy1f = context.viewport.y + context.viewport.height;
     if (!std::isfinite(context.viewport.x) || !std::isfinite(context.viewport.y)
@@ -62,11 +73,6 @@ static void record_draw_rect(VKContext &context) {
 
     if (x1 <= x0 || y1 <= y0)
         return;
-
-    context.draw_rect_x0 = std::min(context.draw_rect_x0, x0);
-    context.draw_rect_y0 = std::min(context.draw_rect_y0, y0);
-    context.draw_rect_x1 = std::max(context.draw_rect_x1, x1);
-    context.draw_rect_y1 = std::max(context.draw_rect_y1, y1);
 
     // surface-sync-max-pixels: only passes drawn into a small viewport or
     // scissor (a luminance or mip chain level) are written back at the scene end.
@@ -200,7 +206,7 @@ static void set_uniform_buffer_address(VKContext &context, MemState &mem, const 
 #endif
     if (!aliases_surface && context.state.need_cpu_buffer_sync()) {
         // we must always cover everything as some small part of the buffer may get changed only
-        context.state.buffer_trapping.access_buffer(address, size, mem, false, true);
+        context.state.buffer_trapping.access_buffer(address, size, mem, false, true, BufferUse::Uniform);
     }
 
     const auto [buffer_address, lower_bound, upper_bound] = context.state.get_matching_device_address(address);
@@ -297,9 +303,8 @@ void mid_scene_flush(VKContext &context, const SceGxmNotification notification) 
         vk::DependencyFlags(), barrier, {}, {});
 
     if (restart_render_pass) {
-        SceGxmNotification empty_notification = { Ptr<uint32_t>(0), 0 };
-        const bool submit = notification.address.address() != 0;
-        context.stop_recording(notification, empty_notification, submit);
+        // a notification waits for this part of the scene
+        context.stop_recording(notification.address.address() != 0);
         context.start_recording();
         context.scene_timestamp++;
     }
@@ -488,9 +493,14 @@ static bool bind_vertex_streams(VKContext &context, MemState &mem, uint32_t inst
         }
 
         for (int i = 0; i < max_stream_idx; i++) {
-            if ((layout.used_streams & (1u << i)) && state.vertex_streams[i].data)
-                // on the PS Vita, shader stores are used most of the time to write to a vertex buffer
-                context.state.buffer_trapping.access_buffer(state.vertex_streams[i].data.address(), static_cast<uint32_t>(state.vertex_streams[i].size), mem, context.state.has_shader_store, false, BufferUse::Vertex);
+            if (!(layout.used_streams & (1u << i)) || !state.vertex_streams[i].data)
+                continue;
+            const Address data = state.vertex_streams[i].data.address();
+            const uint32_t size = static_cast<uint32_t>(state.vertex_streams[i].size);
+            // handle_draw() only looked at the first vertex
+            finish_writes_to(context.state, mem, data, data + size);
+            // on the PS Vita, shader stores are used most of the time to write to a vertex buffer
+            context.state.buffer_trapping.access_buffer(data, size, mem, context.state.has_shader_store, true, BufferUse::Vertex);
         }
     }
 
@@ -705,6 +715,14 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     if (masked_fetch)
         LOG_INFO_ONCE("Using late-tested framebuffer fetch for rejecting GXM masks; programmable blending is ordered per primitive when rasterization-order attachment access is unavailable");
 
+    // the mask is only read by the draws while it can reject pixels, and written by the mask updates
+    if (context.state.features.use_mask_bit && context.render_target->mask_clear_pending && (maskupdate || context.render_target->mask_may_reject)) {
+        if (context.in_renderpass)
+            context.stop_render_pass();
+        context.render_target->ensure_mask();
+        context.clear_mask();
+    }
+
     if (context.in_renderpass && context.in_maskupdate_pass != maskupdate)
         context.stop_render_pass();
 
@@ -738,8 +756,6 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         context.is_first_scene_draw = false;
     }
 
-
-
     if (context.state.features.preserve_f16_nan_as_u16) {
         const VKFragmentProgram &vk_frag_program = *reinterpret_cast<VKFragmentProgram *>(gxm_fragment_program.renderer_data.get());
         if (vk_frag_program.blending.blendEnable)
@@ -752,6 +768,15 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         // restart the render pass to act as a barrier
         context.end_visibility_query();
         context.render_cmd.endRenderPass();
+        // the interlock writes of the shader and the attachment accesses of the other kind of pass are not ordered by the render pass dependencies
+        const vk::MemoryBarrier pass_barrier{
+            .srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+            .dstAccessMask = vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite
+                | vk::AccessFlagBits::eInputAttachmentRead | vk::AccessFlagBits::eDepthStencilAttachmentRead | vk::AccessFlagBits::eDepthStencilAttachmentWrite
+        };
+        const auto fragment_stages = vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eFragmentShader
+            | vk::PipelineStageFlagBits::eEarlyFragmentTests | vk::PipelineStageFlagBits::eLateFragmentTests;
+        context.render_cmd.pipelineBarrier(fragment_stages, fragment_stages, vk::DependencyFlags(), pass_barrier, {}, {});
 
         if (uses_interlock) {
             context.curr_renderpass_info.framebuffer = context.current_shader_interlock_framebuffer;
@@ -770,6 +795,16 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
 
     if (!maskupdate && context.current_visibility_buffer != nullptr && context.current_query_idx != -1 && !context.is_in_query) {
         context.begin_visibility_query();
+    }
+
+    const auto depth_format = context.record.depth_stencil_surface.get_format();
+    const bool float_depth = gxm::is_float_depth_format(depth_format);
+    const bool unclamped_depth = !maskupdate && context.record.viewport_flat && float_depth
+        && context.state.support_unclamped_depth
+        && context.state.deep_stencil_use == vk::Format::eD32SfloatS8Uint;
+    if (context.record.unclamped_depth != unclamped_depth) {
+        context.record.unclamped_depth = unclamped_depth;
+        context.refresh_pipeline = true;
     }
 
 #ifdef __SWITCH__
@@ -813,8 +848,8 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         return;
 
     if (config.log_active_shaders) {
-        const std::string hash_text_f = hex_string(context.record.fragment_program.get(mem)->renderer_data->hash);
-        const std::string hash_text_v = hex_string(context.record.vertex_program.get(mem)->renderer_data->hash);
+        const std::string hash_text_f = hex_string(context.record.fragment_program_hash);
+        const std::string hash_text_v = hex_string(context.record.vertex_program_hash);
 
         LOG_DEBUG("\nVertex  : {}\nFragment: {}", hash_text_v, hash_text_f);
         LOG_DEBUG("Vertex default uniform buffer: {}\n", spdlog::to_hex(context.ubo_data[0], 16));
@@ -847,14 +882,37 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
         pixel_scale /= 2;
 
     auto &vert_ublock = context.curr_vert_ublock.base_block;
-    vert_ublock.viewport_flip = context.record.viewport_flip;
+    // The surface is twice as large with MSAA and no downscale. The guest viewport is not halved for a surface of half
+    // the size of the render target (surface_downscale).
+    const float units_per_pixel = (has_msaa && !has_downscale) ? 2.0f : 1.0f;
+    const float viewport_scale = context.state.res_multiplier * context.surface_downscale;
+    vert_ublock.screen_width = context.render_target->width / context.state.res_multiplier;
+    vert_ublock.screen_height = context.render_target->height / context.state.res_multiplier;
+    // the viewport of Vulkan flips: the shader only shrinks to it, as it is larger by the guard band, and mirrors
+    const vk::PhysicalDeviceLimits &limits = context.state.physical_device_properties.limits;
+    const renderer::HostViewportLimits viewport_limits{
+        .max_size = { static_cast<float>(limits.maxViewportDimensions[0]), static_cast<float>(limits.maxViewportDimensions[1]) },
+        .bounds = { limits.viewportBoundsRange[0], limits.viewportBoundsRange[1] }
+    };
+    const float guard_band = renderer::get_host_guard_band(context.record, units_per_pixel, viewport_scale, vert_ublock.screen_width / context.surface_downscale, vert_ublock.screen_height / context.surface_downscale, viewport_limits);
+    vert_ublock.viewport_flip = { (context.record.viewport_flat ? 1.0f : context.record.viewport_flip[0]) / guard_band, 1.0f / guard_band, 1.0f, 1.0f };
     vert_ublock.viewport_flag = (context.record.viewport_flat) ? 0.0f : 1.0f;
     vert_ublock.z_offset = context.record.z_offset;
     vert_ublock.z_scale = context.record.z_scale;
     vert_ublock.point_scale = pixel_scale;
-    vert_ublock.far_clip = draw_drops_fragments_beyond_far_plane(context.record) ? 1.0f : 0.0f;
-    vert_ublock.screen_width = context.render_target->width / context.state.res_multiplier;
-    vert_ublock.screen_height = context.render_target->height / context.state.res_multiplier;
+    vert_ublock.far_clip = !context.record.unclamped_depth && draw_drops_fragments_beyond_far_plane(context.record) ? 1.0f : 0.0f;
+    // in the units of screen_width
+    vert_ublock.viewport_x_offset = context.record.viewport_xy[0] * context.surface_downscale;
+    vert_ublock.viewport_y_offset = context.record.viewport_xy[1] * context.surface_downscale;
+    vert_ublock.viewport_x_scale = context.record.viewport_xy[2] * context.surface_downscale;
+    vert_ublock.viewport_y_scale = context.record.viewport_xy[3] * context.surface_downscale;
+    vert_ublock.units_per_pixel = units_per_pixel * context.surface_downscale;
+    // without large points the size of a point has to be 1
+    const float corner_size = context.state.physical_device_features.largePoints ? static_cast<float>(context.record.line_width) * viewport_scale : 1.0f;
+    // the polygon mode is only for triangles
+    const bool draws_corners = context.record.front_polygon_mode == SCE_GXM_POLYGON_MODE_TRIANGLE_POINT && type != SCE_GXM_PRIMITIVE_LINES && type != SCE_GXM_PRIMITIVE_POINTS;
+    vert_ublock.corner_size = draws_corners ? corner_size : 0.0f;
+    vert_ublock.unclamped_depth = context.record.unclamped_depth ? 1.0f : 0.0f;
 
     if (context.info_blocks_stale || context.curr_vert_ublock.changed || memcmp(&context.prev_vert_ublock, &vert_ublock, sizeof(vert_ublock)) != 0) {
         // TODO: this intermediate step can be avoided
@@ -1017,7 +1075,24 @@ void draw(VKContext &context, SceGxmPrimitiveType type, SceGxmIndexFormat format
     const bool is_line_draw = type == SCE_GXM_PRIMITIVE_LINES
         || context.record.front_polygon_mode == SCE_GXM_POLYGON_MODE_LINE
         || context.record.front_polygon_mode == SCE_GXM_POLYGON_MODE_TRIANGLE_LINE;
-    sync_line_viewport_offset(context, is_line_draw);
+    sync_draw_viewport(context, is_line_draw, guard_band);
+
+    // the viewport may reach past the band, the scissor ends the draw at its pixels
+    vk::Rect2D scissor = context.scissor;
+    if (std::array<int32_t, 4> band; renderer::get_guard_band_pixels(context.record, units_per_pixel, viewport_scale, band)) {
+        const int64_t left = std::max<int64_t>(scissor.offset.x, band[0]);
+        const int64_t top = std::max<int64_t>(scissor.offset.y, band[1]);
+        const int64_t right = std::min<int64_t>(static_cast<int64_t>(scissor.offset.x) + scissor.extent.width, band[2]);
+        const int64_t bottom = std::min<int64_t>(static_cast<int64_t>(scissor.offset.y) + scissor.extent.height, band[3]);
+        scissor = vk::Rect2D{
+            { static_cast<int32_t>(left), static_cast<int32_t>(top) },
+            { static_cast<uint32_t>(std::max<int64_t>(right - left, 0)), static_cast<uint32_t>(std::max<int64_t>(bottom - top, 0)) }
+        };
+    }
+    if (scissor != context.scissor_set) {
+        context.render_cmd.setScissor(0, scissor);
+        context.scissor_set = scissor;
+    }
 
     if (ordered_fetch) {
         if (ordered_indices) {

@@ -19,7 +19,9 @@
 
 #include <features/state.h>
 #include <renderer/commands.h>
+#include <renderer/completion.h>
 #include <renderer/frame_host.h>
+#include <renderer/surface_tracking.h>
 #include <renderer/types.h>
 #include <threads/queue.h>
 
@@ -170,8 +172,7 @@ struct State {
     std::condition_variable notification_ready;
     std::mutex notification_mutex;
 
-    // Monotonic display-queue frame counter used to bound how far sceGxmEndScene
-    // notifications can outrun the GPU wait thread.
+    // How many frames the game ended, of how many the render thread ran the commands and of how many the GPU is done
     std::atomic<uint64_t> submitted_display_frames{ 0 };
     std::atomic<uint64_t> consumed_display_frames{ 0 };
     std::atomic<uint64_t> completed_display_frames{ 0 };
@@ -214,10 +215,24 @@ struct State {
         std::unique_lock<std::mutex> lock(display_frame_mutex);
         while (completed_display_frames.load(std::memory_order_acquire) < target_frame
             && !render_abort.load(std::memory_order_relaxed)
-            && !device_lost.load(std::memory_order_acquire)) {
+            && !device_lost.load(std::memory_order_acquire)
+            && !command_buffer_queue.is_aborted()) {
             display_frame_done.wait_for(lock, std::chrono::milliseconds(5));
         }
     }
+
+    // What the guest sees once the GPU is done
+    CompletionQueue completions;
+    ReadbackBufferPool readback_buffers;
+    CpuReadWatch cpu_read_watch;
+    SurfaceWrites surface_writes;
+    // Whether the CPU accesses to the surfaces can be seen, by protecting their memory
+    bool can_protect_memory = true;
+    // Whether the backend uses surface_writes and cpu_read_watch. Vulkan and Deko3D compare the memory of their surfaces
+    // instead, as the Switch can't resume a page fault.
+    bool tracks_surfaces = true;
+    // What the scene that ends writes to guest memory without the guest waiting for it, queued after its notifications
+    std::vector<CompletionWork> late_work;
 
     std::vector<ShadersHash> shaders_cache_hashs;
     std::string shader_version;
@@ -251,6 +266,18 @@ struct State {
     std::vector<std::function<void()>> render_tasks;
     // lets the batch loop hand over to the render loop, which runs the tasks
     std::atomic<bool> render_tasks_pending{ false };
+
+    // Precompiling first loads the shaders (from the cache or translated again), then compiles them
+    enum class PrecompileStage {
+        Loading,
+        Compiling,
+    };
+    using PrecompileProgress = std::function<void(PrecompileStage stage, int done, int total)>;
+    // The player chose to leave the precompilation (batch.cpp)
+    std::atomic<bool> precompile_stop{ false };
+    bool precompile_aborted() const {
+        return render_abort.load(std::memory_order_relaxed) || precompile_stop.load(std::memory_order_relaxed);
+    }
 
     std::vector<ShadersHash> precompile_queue;
     bool precompile_requested = false;
@@ -294,6 +321,14 @@ struct State {
     overlay::display_manager *overlay_manager = nullptr;
     bool show_compile_shaders = true;
     bool shader_debug_dump = false;
+
+    // front touchscreen pointer driven by the gamepad right stick, written by the touch module
+    // (positions are normalized 0..1 on the touchscreen) and drawn as an overlay
+    std::atomic<bool> stick_cursor_visible{ false };
+    std::atomic<bool> stick_cursor_pressed{ false };
+    std::atomic<bool> stick_cursor_rear{ false };
+    std::atomic<float> stick_cursor_x{ 0.5f };
+    std::atomic<float> stick_cursor_y{ 0.5f };
 
     uint32_t m_shaders_compiled_count = 0;
     std::chrono::steady_clock::time_point m_shaders_compiled_time{};
@@ -358,7 +393,7 @@ struct State {
     virtual void set_anisotropic_filtering(int anisotropic_filtering) = 0;
     virtual int get_max_2d_texture_width() = 0;
     virtual void set_async_compilation(bool enable) {}
-    void set_surface_sync_state(bool disable) {
+    virtual void set_surface_sync_state(bool disable) {
         disable_surface_sync = disable;
     }
     void set_surface_sync_max_pixels(int pixels) {
@@ -381,18 +416,28 @@ struct State {
     }
     virtual void unmap_memory(MemState &mem, Ptr<void> address) {}
 #ifdef __ANDROID__
-    virtual bool support_custom_drivers() {
-        return false;
-    }
-    virtual void set_turbo_mode(bool set) {}
+    void set_turbo_mode(bool set);
 #endif
 
-    // Surface readbacks may complete after later commands; anything observing guest memory must complete them first
-    virtual bool has_pending_readbacks() const {
-        return false;
-    }
-    virtual void complete_readbacks(MemState &mem, bool wait) {}
-    virtual void complete_readbacks_overlapping(MemState &mem, Address begin, Address end) {}
+    // Ends the scene of context on the GPU and queues what the guest sees of it, but for its notifications: the results
+    // of its visibility tests, and the pixels of surface if store is true. With watch_reads, the CPU reads of the surface
+    // are watched once its pages hold them.
+    virtual void end_scene(Context &context, MemState &mem, const SurfaceDesc &surface, bool store, bool watch_reads) = 0;
+    // Whether depth and stencil samples can be stored to guest memory and loaded from it. Only for the backends with
+    // tracks_surfaces, like the two after it.
+    virtual bool can_store_samples(bool depth) const { return false; }
+    // Copies depth and stencil samples from guest memory to the image of surface, before the first draw of the scene. The ones
+    // that loaded doesn't have become the background values.
+    virtual void load_samples(MemState &mem, const DepthStencilDesc &loaded, const SceGxmDepthStencilSurface &surface) {}
+    // Queues the store of the last pixels or samples drawn to surface, outside of its scene
+    virtual void store_surface(const SurfaceDesc &surface) {}
+    // Whether the GPU is done with the fence, which is then not used again. Waits a while for it if wait is true.
+    virtual bool wait_fence(uint64_t fence, bool wait) = 0;
+    // For the backends without tracks_surfaces: a transfer is about to read from address, so what scenes left on the GPU of
+    // the surface there is written back first
+    virtual void store_transfer_source(MemState &mem, Address address, uint32_t size) {}
+    // A transfer writes from address on
+    virtual void note_transfer_write(Address address) {}
 
     virtual uint32_t get_gpu_version() {
         return 0;
@@ -400,7 +445,18 @@ struct State {
 
     virtual std::string_view get_gpu_name() = 0;
 
-    virtual void precompile_shader(const ShadersHash &hash) = 0;
+    virtual void precompile_shader(const ShadersHash &hash, const Config &cfg) = 0;
+    virtual void precompile_shaders(const std::vector<ShadersHash> &hashes, const Config &cfg, const PrecompileProgress &on_progress) {
+        const int total = static_cast<int>(hashes.size());
+        int done = 0;
+        for (const ShadersHash &hash : hashes) {
+            if (precompile_aborted())
+                break;
+            precompile_shader(hash, cfg);
+            if (on_progress)
+                on_progress(PrecompileStage::Compiling, ++done, total);
+        }
+    }
     // Translate one program ahead of its use (see prepare_search); false when
     // its translation depends on the draw, so it is left to the game's run.
     virtual bool prepare_shader(const SceGxmProgram &program) {

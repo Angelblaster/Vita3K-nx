@@ -22,6 +22,8 @@
 #include <gxm/types.h>
 #include <mem/functions.h>
 #include <renderer/functions.h>
+#include <renderer/shaders.h>
+#include <shader/gxp_parser.h>
 #include <util/align.h>
 #include <util/log.h>
 
@@ -84,10 +86,8 @@ void sync_texture(DKContext &context, MemState &mem, std::size_t index, SceGxmTe
         return;
     }
 
-    if (is_vertex)
-        context.shader_hints.vertex_textures[unit] = format;
-    else
-        context.shader_hints.fragment_textures[unit] = format;
+    renderer::texture::remove_unused_filters(texture);
+    SceGxmTextureFormat new_hint = format;
 
     DKState &state = context.state;
     DKTextureCache &texture_cache = state.texture_cache;
@@ -97,8 +97,8 @@ void sync_texture(DKContext &context, MemState &mem, std::size_t index, SceGxmTe
     // the palette is checked each time
     const uint64_t palette_hash = TextureCache::get_palette_hash(texture, mem);
     const bool already_bound = bound.descriptor == descriptor && bound.scene_timestamp == context.scene_timestamp
-        && bound.hash_generation == texture_cache.hash_generation && bound.cache_changes == texture_cache.cache_changes
-        && bound.palette_hash == palette_hash;
+        && bound.hash_generation == texture_cache.hash_generation && bound.palette_hash == palette_hash
+        && texture_cache.is_current(bound.binding);
 
     std::optional<TextureLookupResult> surface;
     SceGxmColorBaseFormat format_target_of_texture;
@@ -142,15 +142,26 @@ void sync_texture(DKContext &context, MemState &mem, std::size_t index, SceGxmTe
     DkResHandle handle;
     if (already_bound) {
         handle = bound.handle;
+        new_hint = bound.hint;
     } else if (surface.has_value()) {
         // integers, 32-bit float color formats and raw bits cannot be filtered, and surfaces have a single level
         const bool force_nearest = surface->is_raw_bits || is_integer_format(surface->format) || is_non_filterable_float_format(surface->format);
         texture_cache.cache_and_bind_sampler(texture, force_nearest, false);
         handle = dkMakeTextureHandle(surface->slot, texture_cache.get_retrieved_sampler());
     } else {
+        renderer::texture::finish_writes_to_texture(state, mem, texture);
         texture_cache.cache_and_bind_texture(texture, mem);
+        if (texture_cache.is_other_format_bound())
+            new_hint = static_cast<SceGxmTextureFormat>(format | shader::REPLACED_TEXTURE);
         handle = dkMakeTextureHandle(texture_cache.current_texture->image.slot, texture_cache.get_retrieved_sampler());
-        bound = { descriptor, context.scene_timestamp, texture_cache.hash_generation, texture_cache.cache_changes, palette_hash, handle };
+        bound = { descriptor, context.scene_timestamp, texture_cache.hash_generation, texture_cache.get_binding(), palette_hash, handle, new_hint };
+    }
+
+    SceGxmTextureFormat &hint = is_vertex ? context.shader_hints.vertex_textures[unit] : context.shader_hints.fragment_textures[unit];
+    if (hint != new_hint) {
+        if (needs_other_shaders(hint, new_hint))
+            context.refresh_pipeline = true;
+        hint = new_hint;
     }
 
     if (!is_vertex) {
@@ -191,10 +202,6 @@ bool DKTextureCache::init(const bool hashless_texture_cache, const fs::path &tex
     backend = Backend::Deko3D;
 
     support_depth_linear_filtering = true;
-    // depth is read as a float
-    support_x8d24 = false;
-    support_e5rgb9 = true;
-    support_a2rgb10 = true;
     // PVRTC is mapped to RGBA8
     support_pvrt = false;
     support_dxt = true;
@@ -253,7 +260,7 @@ static bool can_decode_pvrt(const SceGxmTexture &texture) {
 }
 
 void DKTextureCache::configure_texture(const SceGxmTexture &gxm_texture) {
-    const SceGxmTextureFormat format = gxm::get_format(gxm_texture);
+    const SceGxmTextureFormat format = renderer::texture::get_upload_format(gxm::get_format(gxm_texture));
     const SceGxmTextureBaseFormat base_format = gxm::get_base_format(format);
 
     const bool is_cube = (gxm_texture.texture_type() == SCE_GXM_TEXTURE_CUBE || gxm_texture.texture_type() == SCE_GXM_TEXTURE_CUBE_ARBITRARY);
@@ -557,12 +564,6 @@ static Swizzle to_format_channels(Swizzle swizzle, SceGxmTextureBaseFormat base_
             case DkImageSwizzle_Alpha: channel = DkImageSwizzle_Red; break;
             default: break;
             }
-        } else if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U2U10U10U10) {
-            // RGB10A2 has red in its low bits
-            if (channel == DkImageSwizzle_Red)
-                channel = DkImageSwizzle_Blue;
-            else if (channel == DkImageSwizzle_Blue)
-                channel = DkImageSwizzle_Red;
         }
     }
     return swizzle;

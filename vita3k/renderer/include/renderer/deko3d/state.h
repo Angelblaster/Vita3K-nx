@@ -102,13 +102,15 @@ struct DKState : public renderer::State {
 
     // a program wrote to guest memory since the last barrier
     bool memory_stores_pending = false;
+    // a storage buffer has other data than when the caches of the shaders were invalidated last
+    bool storage_changed = true;
 
     uint64_t frame_timestamp = 1;
     // submission_head at the end of the last frames
     std::array<uint64_t, MAX_FRAMES_RENDERING> frame_submissions{};
 
     std::map<Address, MappedMemory, std::greater<Address>> mapped_memories;
-    // the wait thread looks mappings up too
+    // the completion thread looks mappings up too
     std::mutex mapped_memories_mutex;
 #ifdef VITA3K_IDENTITY_MEMORY
     // the mapping that the last vertices or indices were in
@@ -127,16 +129,28 @@ struct DKState : public renderer::State {
     struct CleanedRange {
         uintptr_t begin;
         uintptr_t end;
+        // clean_count after its last part was cleaned
+        uint64_t clean;
     };
     std::array<CleanedRange, 16> cleaned_ranges{};
     uint32_t cleaned_range_count = 0;
     uint32_t cleaned_range_next = 0;
     uint64_t cleaned_generation = 0;
+    uint64_t clean_count = 0;
+    // clean_count when the caches of the shaders were invalidated last
+    uint64_t invalidated_clean = 0;
+#ifndef VITA3K_IDENTITY_MEMORY
+    // and the last one that was flushed
+    uintptr_t flushed_begin = 0;
+    uintptr_t flushed_end = 0;
+    uint64_t flushed_generation = 0;
+#endif
 
-    // handled by one thread for all the contexts
-    Queue<WaitThreadRequest> request_queue;
-    std::thread gpu_request_wait_thread;
-    // how far that thread has read the readback ring
+    // the fences that the completion queue waits for, by their number
+    std::deque<std::pair<uint64_t, DkFence>> queued_fences;
+    std::mutex queued_fences_mutex;
+    uint64_t last_fence_number = 0;
+    // how far the completion thread has read the readback ring
     std::atomic<uint64_t> readback_processed_head{ 0 };
     // and how far it was asked to
     uint64_t readback_requested_head = 0;
@@ -144,7 +158,7 @@ struct DKState : public renderer::State {
     bool surface_sync_clamp_rt = true;
 
     // Zcull cannot follow a depth written by the shader (Switch 1): it is off for those draws, and invalidated after them
-    bool zcull_region_off = false;
+    bool zcull_off = false;
     bool zcull_stale = false;
 
     DKState();
@@ -154,7 +168,14 @@ struct DKState : public renderer::State {
     void late_init(const Config &cfg, const std::string_view game_id, MemState &mem) override;
     void set_app(const char *title_id, const char *self_name) override;
     void cleanup() override;
-    void wait_thread_function(const MemState &mem);
+    void end_scene(renderer::Context &scene_context, MemState &mem, const SurfaceDesc &surface, bool store, bool watch_reads) override;
+    bool wait_fence(uint64_t fence, bool wait) override;
+    void store_transfer_source(MemState &mem, Address address, uint32_t size) override {
+        surface_cache.store_transfer_source(address, size);
+    }
+    void note_transfer_write(Address address) override {
+        surface_cache.note_cpu_write(address);
+    }
 
     TextureCache *get_texture_cache() override {
         return &texture_cache;
@@ -178,12 +199,16 @@ struct DKState : public renderer::State {
     DkGpuAddr get_matching_mapping(Address address, uint32_t size);
     // at most up to the end of the mapping, size 0 if it is not imported
     DkBufExtents get_mapping_from(Address address, uint32_t size);
-    // before the GPU reads imported memory
-    void clean_guest_range(void *host, uint32_t size);
+    // before the GPU reads imported memory, returns the clean that brought the range up to date
+    uint64_t clean_guest_range(void *host, uint32_t size);
+#ifndef VITA3K_IDENTITY_MEMORY
+    // before the GPU writes to it: a later write-back of the CPU caches must not undo that
+    void flush_guest_range(void *host, uint32_t size);
+#endif
 
     std::string_view get_gpu_name() override;
 
-    void precompile_shader(const ShadersHash &hash) override;
+    void precompile_shader(const ShadersHash &hash, const Config &cfg) override;
     bool prepare_shader(const SceGxmProgram &program) override;
     bool is_prepared(const std::string &signature) override;
     void set_prepared(const std::string &signature) override;
@@ -209,8 +234,10 @@ struct DKState : public renderer::State {
     bool collect_submissions(bool wait, bool even_if_aborted = false);
     // also while the session stops, before resources are freed
     void wait_idle();
-    void drain_request_queue(bool wait_for_gpu);
-    // what was read back so far is free once the wait thread gets there
+    // the work queued after it waits for the fence
+    void push_fence_wait(const DkFence &fence);
+    // what was read back so far is free once the completion thread gets there
+    HostWork readback_done_work();
     void release_readback();
     void new_frame();
 

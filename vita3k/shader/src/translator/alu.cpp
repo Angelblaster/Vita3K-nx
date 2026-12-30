@@ -260,7 +260,7 @@ bool USSETranslatorVisitor::vmad2(
     inst.opr.src2.flags = decode_modifier(src2_mod);
 
     // Log the instruction
-    LOG_DISASM("{:016x}: {}{}2 {} {} {} {}", m_instr, disasm::e_predicate_str(static_cast<ExtPredicate>(pred)), disasm::opcode_str(op), disasm::operand_to_str(inst.opr.dest, dest_mask),
+    LOG_DISASM("{:016x}: {}{}2 {} {} {} {}", m_instr, disasm::e_predicate_str(short_vec_predicate_to_ext(pred)), disasm::opcode_str(op), disasm::operand_to_str(inst.opr.dest, dest_mask),
         disasm::operand_to_str(inst.opr.src0, dest_mask), disasm::operand_to_str(inst.opr.src1, dest_mask), disasm::operand_to_str(inst.opr.src2, dest_mask));
 
     m_b.setDebugSourceLocation(m_recompiler.cur_pc, nullptr);
@@ -619,8 +619,15 @@ bool USSETranslatorVisitor::v32nmad(
     set_repeat_multiplier(2, 2, 2, 2);
     const int dest_offset = get_repeat_offset(inst.opr.dest, 0, RepeatMode::SLMSI, inst.opr.dest.bank, true);
     const int src1_offset = get_repeat_offset(inst.opr.src1, 0, RepeatMode::SLMSI, inst.opr.src1.bank);
-    const int src2_offset = get_repeat_offset(inst.opr.src2, 0, RepeatMode::SLMSI, inst.opr.src2.bank);
+    int src2_offset = get_repeat_offset(inst.opr.src2, 0, RepeatMode::SLMSI, inst.opr.src2.bank);
     reset_repeat_multiplier();
+
+    // The second source can be the pair that the first one gets with its SMBO offset (Phantasy Star Nova). Adding the
+    // offset to it again would leave the bank.
+    if (m_smbo_active && inst.opr.src1.bank == RegisterBank::SECATTR && inst.opr.src2.bank == RegisterBank::SECATTR
+        && src1_offset == src2_offset && inst.opr.src1.num + src1_offset == inst.opr.src2.num
+        && inst.opr.src2.num + src2_offset >= REG_SA_COUNT)
+        src2_offset = 0;
 
     spv::Id result = do_alu_op(inst, source_mask, dest_mask, src1_offset, src2_offset);
 

@@ -21,11 +21,12 @@
 
 #include <gxm/functions.h>
 #include <mem/functions.h>
+#include <renderer/color_store.h>
 #include <renderer/texture/packed.h>
 #include <renderer/texture/readback.h>
 #include <util/change_hash.h>
 #include <util/log.h>
-#include <util/vector_utils.h>
+#include <util/switch_thread.h>
 
 #include <switch.h>
 
@@ -33,171 +34,49 @@
 #include <array>
 #include <cmath>
 
-extern "C" {
-#include <libswscale/swscale.h>
-}
-
 namespace renderer::deko3d {
-
-static bool format_support_swizzle(SceGxmColorBaseFormat format) {
-    // do we support something more than the identity swizzle
-    // for now we do not support any texture whose component size
-    // are all not the same or not a multiple of a byte
-    return format != SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10
-        && format != SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10
-        && format != SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4
-        && format != SCE_GXM_COLOR_BASE_FORMAT_U1U5U5U5
-        && format != SCE_GXM_COLOR_BASE_FORMAT_SE5M9M9M9
-        && format != SCE_GXM_COLOR_BASE_FORMAT_F11F11F10
-        && format != SCE_GXM_COLOR_BASE_FORMAT_U5U6U5;
-}
-
-static bool format_need_additional_memory(SceGxmColorBaseFormat format) {
-    // we are using 4-component surfaces to emulate them
-    // so we can't simply use the allocated memory for them
-    return format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8;
-}
 
 static bool is_rgba8(DkImageFormat format) {
     return format == DkImageFormat_RGBA8_Unorm || format == DkImageFormat_RGBA8_Unorm_sRGB;
 }
 
-static bool surface_is_repacked_u4u4u4u4(const ColorSurfaceCacheInfo &surface) {
-    return surface.format == SCE_GXM_COLOR_BASE_FORMAT_U4U4U4U4 && is_rgba8(surface.texture.format);
-}
-
-static bool surface_is_repacked_float(const ColorSurfaceCacheInfo &surface) {
-    return surface.texture.format == DkImageFormat_RGBA16_Float
-        && (surface.format == SCE_GXM_COLOR_BASE_FORMAT_U2F10F10F10
-            || surface.format == SCE_GXM_COLOR_BASE_FORMAT_SE5M9M9M9);
-}
-
-// The image has red in the low bits. For the other order of the format, red and blue are swapped on write-back.
-static bool surface_needs_10_bit_swap(const ColorSurfaceCacheInfo &surface) {
-    return surface.format == SCE_GXM_COLOR_BASE_FORMAT_U2U10U10U10 && surface.swizzle[0] != DkImageSwizzle_Red;
-}
-
-static uint64_t hash_synced_surface(const MemState &mem, const ColorSurfaceCacheInfo &info) {
-    const uint8_t *bytes = info.data.cast<const uint8_t>().get(mem);
-    if (!bytes || info.total_bytes == 0)
-        return 0;
-    return change_hash(bytes, info.total_bytes);
-}
-
-// the queue only refuses requests once aborted, the callback is then destroyed without being run
-static void push_callback(DKState &state, CallbackRequestFunction &&callback) {
-    auto request = std::make_unique<CallbackRequestFunction>(std::move(callback));
-    if (state.request_queue.push(CallbackRequest{ request.get() }))
-        request.release();
-}
-
-static void pack_float_surface(uint8_t *dst, const uint8_t *src, const ColorSurfaceCacheInfo &surface, const DkScissor &region) {
-    using renderer::texture::PackedColorOrder;
-    PackedColorOrder order = PackedColorOrder::ABGR;
-    switch (surface.swizzle[0]) {
-    case DkImageSwizzle_Blue: order = PackedColorOrder::ARGB; break;
-    case DkImageSwizzle_Alpha: order = PackedColorOrder::RGBA; break;
-    case DkImageSwizzle_Green: order = PackedColorOrder::BGRA; break;
-    default: break;
-    }
-    const uint32_t pixel_stride = surface.stride_bytes / sizeof(uint32_t);
-    for (uint32_t y = region.y; y < region.y + region.height; ++y) {
-        const uint8_t *const src_row = src + (size_t(y) * pixel_stride + region.x) * 4 * sizeof(uint16_t);
-        uint8_t *const dst_row = dst + size_t(y) * surface.stride_bytes + region.x * sizeof(uint32_t);
-        if (surface.format == SCE_GXM_COLOR_BASE_FORMAT_SE5M9M9M9)
-            renderer::texture::pack_se5m9m9m9_row(dst_row, src_row, region.width, surface.swizzle[0] == DkImageSwizzle_Blue);
-        else
-            renderer::texture::pack_u2f10f10f10_row(dst_row, src_row, region.width, order);
-    }
-}
-
-static uint8_t unorm8_to_unorm4(uint8_t value) {
-    return static_cast<uint8_t>((static_cast<uint32_t>(value) * 15 + 127) / 255);
-}
-
-// the swizzle is the one of a texture that has red in its low bits
-static void pack_rgba8_to_u4u4u4u4(uint8_t *dst, const uint8_t *src, uint32_t pixel_stride, const DkScissor &region, const Swizzle &swizzle) {
-    const Swizzle mapping = color_to_texture_swizzle(swizzle, rgba_mapping);
-    std::array<uint32_t, 4> channels;
-    for (size_t i = 0; i < channels.size(); ++i) {
-        if (mapping[i] < DkImageSwizzle_Red || mapping[i] > DkImageSwizzle_Alpha) {
-            LOG_ERROR_ONCE("Unsupported RGBA4444 surface swizzle");
-            return;
-        }
-        channels[i] = static_cast<uint32_t>(mapping[i]) - static_cast<uint32_t>(DkImageSwizzle_Red);
-    }
-
-    for (uint32_t y = region.y; y < region.y + region.height; ++y) {
-        uint8_t *dst_row = dst + static_cast<size_t>(y) * pixel_stride * sizeof(uint16_t);
-        const uint8_t *src_row = src + static_cast<size_t>(y) * pixel_stride * 4;
-
-        for (uint32_t x = region.x; x < region.x + region.width; ++x) {
-            const uint8_t c0 = unorm8_to_unorm4(src_row[x * 4 + channels[0]]);
-            const uint8_t c1 = unorm8_to_unorm4(src_row[x * 4 + channels[1]]);
-            const uint8_t c2 = unorm8_to_unorm4(src_row[x * 4 + channels[2]]);
-            const uint8_t c3 = unorm8_to_unorm4(src_row[x * 4 + channels[3]]);
-            const uint16_t packed = static_cast<uint16_t>(c0 | (c1 << 4) | (c2 << 8) | (c3 << 12));
-            memcpy(dst_row + x * sizeof(packed), &packed, sizeof(packed));
-        }
-    }
+HostPixels get_host_pixels(const SceGxmColorFormat format, const DkImageFormat image_format) {
+    const SceGxmColorBaseFormat base_format = gxm::get_base_format(format);
+    if (get_image_format(format) != base_format)
+        return can_store_color_surface(format, HostPixels::Rgba8) ? HostPixels::Rgba8 : HostPixels::Rg16;
+    if (is_rgba8(image_format) && base_format != SCE_GXM_COLOR_BASE_FORMAT_U8U8U8U8)
+        return HostPixels::Rgba8;
+    if (image_format == DkImageFormat_RGBA16_Float && base_format != SCE_GXM_COLOR_BASE_FORMAT_F16F16F16F16)
+        return HostPixels::Rgba16f;
+    return HostPixels::Guest;
 }
 
 template <typename T>
-static void swizzle_text_T_2(T *pixels, uint32_t nb_pixel) {
-    for (uint32_t i = 0; i < nb_pixel; i++) {
-        std::swap(pixels[2 * i], pixels[2 * i + 1]);
-    }
-}
-
-template <typename T, size_t type>
-static void swizzle_text_T_4(T *pixels, uint32_t nb_pixel) {
-    for (uint32_t i = 0; i < nb_pixel; i++) {
-        if constexpr (type == 0) {
-            // BGRA
-            std::swap(pixels[4 * i], pixels[4 * i + 2]);
-        } else if constexpr (type == 1) {
-            // ABGR
-            std::swap(pixels[4 * i], pixels[4 * i + 3]);
-            std::swap(pixels[4 * i + 1], pixels[4 * i + 2]);
-        } else {
-            // ARGB
-            T copy[] = { pixels[4 * i],
-                pixels[4 * i + 1],
-                pixels[4 * i + 2],
-                pixels[4 * i + 3] };
-            pixels[4 * i] = copy[3];
-            pixels[4 * i + 1] = copy[0];
-            pixels[4 * i + 2] = copy[1];
-            pixels[4 * i + 3] = copy[2];
-        }
-    }
-}
-
-template <typename T>
-static void swizzle_text_T(T *pixels, uint32_t nb_pixel, const ColorSurfaceCacheInfo *surface) {
+static void copy_swizzled_row(T *dst, const T *src, uint32_t nb_pixel, DkImageFormat image_format, const Swizzle &swizzle) {
+    using renderer::texture::copy_channels_row;
     // there can only be 2 or 4 component textures here
-    if (get_component_count(surface->texture.format) == 2) {
-        swizzle_text_T_2<T>(pixels, nb_pixel);
-    } else {
-        // find the swizzle
-        // swizzles are inversed
-        switch (surface->swizzle[0]) {
-        case DkImageSwizzle_Blue:
-            // BGRA
-            swizzle_text_T_4<T, 0>(pixels, nb_pixel);
-            break;
-        case DkImageSwizzle_Alpha:
-            // ABGR
-            swizzle_text_T_4<T, 1>(pixels, nb_pixel);
-            break;
-        case DkImageSwizzle_Green:
-            // ARGB
-            swizzle_text_T_4<T, 2>(pixels, nb_pixel);
-            break;
-        default:
-            // RGBA, nothing to swap
-            break;
-        }
+    if (get_component_count(image_format) == 2) {
+        renderer::texture::swap_channels_row(dst, src, nb_pixel);
+        return;
+    }
+    // swizzles are inversed
+    switch (swizzle[0]) {
+    case DkImageSwizzle_Blue:
+        // BGRA
+        copy_channels_row<{ 2, 1, 0, 3 }>(dst, src, nb_pixel);
+        break;
+    case DkImageSwizzle_Alpha:
+        // ABGR
+        copy_channels_row<{ 3, 2, 1, 0 }>(dst, src, nb_pixel);
+        break;
+    case DkImageSwizzle_Green:
+        // ARGB
+        copy_channels_row<{ 3, 0, 1, 2 }>(dst, src, nb_pixel);
+        break;
+    default:
+        // RGBA, nothing to swap
+        memcpy(dst, src, size_t(nb_pixel) * 4 * sizeof(T));
+        break;
     }
 }
 
@@ -264,10 +143,7 @@ DkBufExtents DKSurfaceCache::retrieve_color_surface_as_buffer(Address address, u
     if (!guest_bpp || host_bpp != guest_bpp || surface.stride_bytes == 0 || surface.stride_bytes % guest_bpp != 0)
         return {};
 
-    const bool direct_mapping = !format_need_additional_memory(surface.format)
-        && !surface_is_repacked_u4u4u4u4(surface)
-        && !surface_is_repacked_float(surface)
-        && surface.swizzle[0] == DkImageSwizzle_Red;
+    const bool direct_mapping = holds_guest_bits(surface.guest_format, get_host_pixels(surface.guest_format, surface.texture.format));
     if (!direct_mapping)
         return {};
 
@@ -361,21 +237,9 @@ void DKSurfaceCache::note_cpu_write(const Address address) {
     }
 }
 
-bool DKSurfaceCache::check_for_surface(MemState &mem, Address source_address, CallbackRequestFunction &callback, Address target_address, uint32_t source_size) {
+void DKSurfaceCache::store_transfer_source(Address source_address, uint32_t source_size) {
     if (state.disable_surface_sync)
-        return false;
-
-    if (target_address)
-        note_cpu_write(target_address);
-
-    if (vector_utils::find_index(cpu_surfaces_changed, source_address) != -1) {
-        // there is a transfer operation pending on this surface, just add the callback after and we are done
-        push_callback(state, std::move(callback));
-
-        if (target_address)
-            cpu_surfaces_changed.push_back(target_address);
-        return true;
-    }
+        return;
 
     auto it = color_address_lookup.find(source_address);
     if (it == color_address_lookup.end()) {
@@ -383,7 +247,7 @@ bool DKSurfaceCache::check_for_surface(MemState &mem, Address source_address, Ca
         // target starts past the surface base and would otherwise read stale guest memory.
         it = find_color_surface_containing(source_address, source_size);
         if (it == color_address_lookup.end())
-            return false;
+            return;
     }
 
     auto &surface = *it->second;
@@ -391,14 +255,17 @@ bool DKSurfaceCache::check_for_surface(MemState &mem, Address source_address, Ca
     // Note: that's not the best behavior but it should be fine
     // also it prevents invalidated surfaces from causing issues
     if (surface.last_frame_rendered + MAX_FRAMES_RENDERING <= state.frame_timestamp)
-        return false;
+        return;
+    // a transfer wrote to it since it was drawn, its memory has the newer pixels
+    if (surface.dirty)
+        return;
 
     // With surface_sync_max_pixels, its scene ends write it back whole from now on
     surface.memory_read_seen = true;
 
     // we found something
     if (!surface.need_surface_sync || surface.writeback_partial) {
-        // write the surface back first, the callback runs after that
+        // write the surface back first, the transfer runs after that
         surface.need_surface_sync = true;
 
         // the surface of the scene being drawn is still to be written back
@@ -409,27 +276,31 @@ bool DKSurfaceCache::check_for_surface(MemState &mem, Address source_address, Ca
         last_written_surface = scene_surface;
 
         if (synced) {
-            const DkFence fence = state.submit();
-            state.request_queue.push(FenceWaitRequest{ fence });
-            send_surface_sync(*synced, copy);
+            state.push_fence_wait(state.submit());
+            if (std::optional<HostWork> work = surface_sync_work(*synced, copy))
+                state.completions.push(std::move(*work));
             state.release_readback();
         }
     }
-
-    // now push the callback
-    push_callback(state, std::move(callback));
-
-    if (target_address)
-        cpu_surfaces_changed.push_back(target_address);
-
-    return true;
 }
 
-void DKSurfaceCache::send_surface_sync(ColorSurfaceCacheInfo &surface, const BufferSyncRequest &copy) {
-    if (surface.need_post_surface_sync)
-        state.request_queue.push(PostSurfaceSyncRequest{ &surface, surface.generation, surface.sync_generation, surface.synced_rect, copy.source, copy.size, surface.writeback_partial });
-    else if (copy.size != 0)
-        state.request_queue.push(copy);
+std::optional<HostWork> DKSurfaceCache::surface_sync_work(ColorSurfaceCacheInfo &surface, const BufferSyncRequest &copy) {
+    if (surface.need_post_surface_sync) {
+        const PostSurfaceSyncRequest request{ &surface, surface.generation, surface.sync_generation, surface.guest_format, surface.synced_rect, copy.source, copy.size, surface.writeback_partial };
+        const Address begin = surface.data.address();
+        return HostWork{ [this, request]() {
+                            const SwitchBackgroundWork background_work;
+                            perform_post_surface_sync(*state.mem, request);
+                        },
+            begin, begin + surface.total_bytes };
+    }
+    if (copy.size == 0)
+        return std::nullopt;
+    return HostWork{ [this, copy]() {
+                        const SwitchBackgroundWork background_work;
+                        perform_buffer_surface_sync(*state.mem, copy);
+                    },
+        copy.location, copy.location + copy.size };
 }
 
 ColorSurfaceCacheInfo *DKSurfaceCache::perform_surface_sync(BufferSyncRequest &copy, const bool scene_end) {
@@ -452,20 +323,17 @@ ColorSurfaceCacheInfo *DKSurfaceCache::perform_surface_sync(BufferSyncRequest &c
             context->draw_rect_x1, context->draw_rect_y1);
     }
 
-    // this works for surface swizzles
-    bool is_swizzle_identity = surface.swizzle[0] == DkImageSwizzle_Red;
-    const bool swap_10_bit = surface_needs_10_bit_swap(surface);
-    if (!is_swizzle_identity && !swap_10_bit && !format_support_swizzle(surface.format) && !surface_is_repacked_u4u4u4u4(surface)) {
-        LOG_WARN_ONCE("Surface sync with swizzle is not supported for a packed format");
-        is_swizzle_identity = true;
+    const HostPixels host_pixels = get_host_pixels(surface.guest_format, surface.texture.format);
+    if (!can_store_color_surface(surface.guest_format, host_pixels)) {
+        LOG_WARN_ONCE("Surface sync is not supported for the color format {}", log_hex(surface.guest_format));
+        return nullptr;
     }
+    const bool holds_guest_pixels = holds_guest_bits(surface.guest_format, host_pixels);
 
     const uint32_t pixel_stride = surface.stride_bytes / guest_bpp;
     // the image has another texel size than guest memory
-    const bool is_repacked = format_need_additional_memory(surface.format)
-        || surface_is_repacked_u4u4u4u4(surface)
-        || surface_is_repacked_float(surface);
-    const bool can_clamp = state.surface_sync_clamp_rt && !is_repacked && is_swizzle_identity;
+    const bool is_repacked = host_pixels != HostPixels::Guest;
+    const bool can_clamp = state.surface_sync_clamp_rt && holds_guest_pixels;
 
     int32_t sync_x0 = 0;
     int32_t sync_y0 = 0;
@@ -495,7 +363,7 @@ ColorSurfaceCacheInfo *DKSurfaceCache::perform_surface_sync(BufferSyncRequest &c
         }
         surface.next_partial_sync_frame = state.frame_timestamp + frames_between_syncs;
         // the other converted formats go back whole
-        rect_only = is_swizzle_identity && (!is_repacked || surface_is_repacked_float(surface));
+        rect_only = holds_guest_pixels || host_pixels == HostPixels::Rgba16f;
         if (rect_only) {
             sync_x0 = small_x0;
             sync_y0 = small_y0;
@@ -601,7 +469,7 @@ ColorSurfaceCacheInfo *DKSurfaceCache::perform_surface_sync(BufferSyncRequest &c
     surface.sync_rect_only = rect_only;
     surface.writeback_partial = rect_only && clamp_sync;
     surface.synced_rect = DkScissor{ static_cast<uint32_t>(sync_x0), static_cast<uint32_t>(sync_y0), sync_width, sync_height };
-    surface.need_post_surface_sync = is_repacked || !is_swizzle_identity;
+    surface.need_post_surface_sync = !holds_guest_pixels;
 #ifdef VITA3K_IDENTITY_MEMORY
     disarm_write_watch(surface, &context->mem);
 #endif
@@ -613,6 +481,7 @@ ColorSurfaceCacheInfo *DKSurfaceCache::perform_surface_sync(BufferSyncRequest &c
     copy.cache_info = &surface;
     copy.generation = surface.generation;
     copy.sync_generation = surface.sync_generation;
+    copy.format = surface.guest_format;
     copy.partial = surface.writeback_partial;
 
     last_written_surface = nullptr;
@@ -620,71 +489,47 @@ ColorSurfaceCacheInfo *DKSurfaceCache::perform_surface_sync(BufferSyncRequest &c
 }
 
 // on the wait thread, source is the first texel of the region
-static void convert_synced_surface(const MemState &mem, ColorSurfaceCacheInfo *surface, const DkScissor &region, const uint8_t *source) {
-    const uint32_t guest_bpp = gxm::bits_per_pixel(surface->format) / 8;
-    const uint32_t pixel_stride = surface->stride_bytes / guest_bpp;
-    uint8_t *pixels = surface->data.cast<uint8_t>().get(mem);
+static void convert_synced_surface(const MemState &mem, const SyncedSurface &surface, const DkScissor &region, const uint8_t *source) {
+    const SceGxmColorBaseFormat base_format = gxm::get_base_format(surface.format);
+    const uint32_t guest_bpp = gxm::bits_per_pixel(base_format) / 8;
+    const uint32_t pixel_stride = surface.stride_bytes / guest_bpp;
+    uint8_t *pixels = surface.data.cast<uint8_t>().get(mem);
     if (!pixels)
         return;
 
-    const uint32_t host_bpp = get_bytes_per_block(surface->texture.format);
-    // the converters take the address of the first texel of the surface
-    const size_t first_pixel = size_t(region.y) * pixel_stride + region.x;
-    const uint8_t *const surface_texels = source - first_pixel * host_bpp;
-
-    if (surface_is_repacked_float(*surface)) {
-        pack_float_surface(pixels, surface_texels, *surface, region);
+    const uint32_t host_bpp = get_bytes_per_block(surface.image_format);
+    const uint32_t component_bits = get_first_component_bits(surface.image_format);
+    const HostPixels host_pixels = get_host_pixels(surface.format, surface.image_format);
+    const bool is_24_bit = base_format == SCE_GXM_COLOR_BASE_FORMAT_U8U8U8;
+    const bool same_texels = host_pixels == HostPixels::Guest && (component_bits == 8 || component_bits == 16 || component_bits == 32);
+    if (!is_24_bit && !same_texels) {
+        const SurfaceDesc desc{
+            .address = surface.data.address(),
+            .width = surface.width,
+            .height = surface.height,
+            .stride = pixel_stride,
+            .layout = layout::Type::Linear,
+            .format = surface.format
+        };
+        // it takes the address of the first texel of the surface
+        const size_t first_pixel = size_t(region.y) * pixel_stride + region.x;
+        store_color_surface(desc, pixels, host_pixels, source - first_pixel * host_bpp, pixel_stride * host_bpp, { region.x, region.y, region.width, region.height });
         return;
     }
 
-    if (surface_is_repacked_u4u4u4u4(*surface)) {
-        pack_rgba8_to_u4u4u4u4(pixels, surface_texels, pixel_stride, region, surface->swizzle);
-        return;
-    }
-
-    if (format_need_additional_memory(surface->format)) {
-        // special case, use a custom function (the context of another size or format is replaced)
-        const bool is_swizzle_identity = surface->swizzle[0] == DkImageSwizzle_Red;
-        const AVPixelFormat dst_fmt = is_swizzle_identity ? AV_PIX_FMT_RGB24 : AV_PIX_FMT_BGR24;
-        surface->sws_context = sws_getCachedContext(surface->sws_context, region.width, region.height, AV_PIX_FMT_RGB0,
-            region.width, region.height, dst_fmt, 0, nullptr, nullptr, nullptr);
-        if (!surface->sws_context) {
-            LOG_ERROR_ONCE("Could not convert a {}x{} 24-bit surface", region.width, region.height);
-            return;
-        }
-
-        const uint8_t *const src[4] = { source };
-        uint8_t *const dst[4] = { pixels + first_pixel * 3 };
-        const int src_stride[4] = { static_cast<int>(pixel_stride * 4) };
-        const int dst_stride[4] = { static_cast<int>(pixel_stride * 3) };
-        sws_scale(surface->sws_context, src, src_stride, 0, region.height, dst, dst_stride);
-        return;
-    }
-
-    // same texels, other channel order
-    const bool swap_10_bit = surface_needs_10_bit_swap(*surface);
+    // other channel order
+    const Swizzle swizzle = color::translate_swizzle(surface.format);
     for (uint32_t row = 0; row < region.height; ++row) {
-        auto *row_pixels = pixels + size_t(region.y + row) * surface->stride_bytes + size_t(region.x) * guest_bpp;
-        memcpy(row_pixels, source + size_t(row) * surface->stride_bytes, size_t(region.width) * guest_bpp);
-        if (swap_10_bit) {
-            auto *words = reinterpret_cast<uint32_t *>(row_pixels);
-            for (uint32_t x = 0; x < region.width; ++x) {
-                const uint32_t word = words[x];
-                words[x] = (word & 0xC00FFC00U) | ((word & 0x3FFU) << 20) | ((word >> 20) & 0x3FFU);
-            }
-            continue;
-        }
-        switch (get_first_component_bits(surface->texture.format)) {
-        case 8:
-            swizzle_text_T<uint8_t>(row_pixels, region.width, surface);
-            break;
-        case 16:
-            swizzle_text_T<uint16_t>(reinterpret_cast<uint16_t *>(row_pixels), region.width, surface);
-            break;
-        case 32:
-            swizzle_text_T<uint32_t>(reinterpret_cast<uint32_t *>(row_pixels), region.width, surface);
-            break;
-        }
+        auto *row_pixels = pixels + size_t(region.y + row) * surface.stride_bytes + size_t(region.x) * guest_bpp;
+        const uint8_t *const row_texels = source + size_t(row) * pixel_stride * host_bpp;
+        if (is_24_bit)
+            renderer::texture::pack_u8u8u8_row(row_pixels, row_texels, region.width, swizzle[0] != DkImageSwizzle_Red);
+        else if (component_bits == 8)
+            copy_swizzled_row(row_pixels, row_texels, region.width, surface.image_format, swizzle);
+        else if (component_bits == 16)
+            copy_swizzled_row(reinterpret_cast<uint16_t *>(row_pixels), reinterpret_cast<const uint16_t *>(row_texels), region.width, surface.image_format, swizzle);
+        else
+            copy_swizzled_row(reinterpret_cast<uint32_t *>(row_pixels), reinterpret_cast<const uint32_t *>(row_texels), region.width, surface.image_format, swizzle);
     }
 }
 
@@ -705,42 +550,58 @@ static void copy_readback_to_guest(const MemState &mem, Address address, const u
     }
 }
 
-void DKSurfaceCache::perform_buffer_surface_sync(const MemState &mem, const BufferSyncRequest &request) {
+std::optional<SyncedSurface> DKSurfaceCache::begin_write_back(ColorSurfaceCacheInfo &info, const uint32_t generation, const SceGxmColorFormat format) {
     const std::lock_guard<std::mutex> lock(post_sync_mutex);
-    if (request.cache_info && request.cache_info->generation != request.generation)
-        return;
+    if (info.generation != generation)
+        return std::nullopt;
+    info.synced_hash_valid = false;
+    return SyncedSurface{ info.data, info.total_bytes, info.stride_bytes, info.original_width, info.original_height, format, info.texture.format };
+}
 
+void DKSurfaceCache::end_write_back(const MemState &mem, ColorSurfaceCacheInfo &info, const uint32_t generation, const uint32_t sync_generation, const SyncedSurface &surface) {
+    const auto is_current = [&]() { return info.generation == generation && info.sync_generation == sync_generation; };
+    {
+        const std::lock_guard<std::mutex> lock(post_sync_mutex);
+        if (!is_current())
+            return;
+    }
+    const uint8_t *const bytes = surface.data.cast<const uint8_t>().get(mem);
+    const uint64_t hash = bytes ? change_hash(bytes, surface.total_bytes) : 0;
+
+    const std::lock_guard<std::mutex> lock(post_sync_mutex);
+    if (is_current()) {
+        info.synced_hash = hash;
+        info.synced_hash_valid = true;
+    }
+}
+
+void DKSurfaceCache::perform_buffer_surface_sync(const MemState &mem, const BufferSyncRequest &request) {
     const auto span = request.rows.count ? request.rows.span_size() : std::optional<uint32_t>(request.size);
     if (!span || *span != request.size || !is_valid_addr_range_size(mem, request.location, request.size)) {
         LOG_ERROR("Invalid surface readback range");
         return;
     }
+    std::optional<SyncedSurface> surface;
+    if (request.cache_info && !(surface = begin_write_back(*request.cache_info, request.generation, request.format)))
+        return;
+
     // drop the stale cache lines
     armDCacheFlush(const_cast<uint8_t *>(request.source), request.size);
     copy_readback_to_guest(mem, request.location, request.source, request.size, request.rows);
-
-    if (request.cache_info && request.cache_info->sync_generation == request.sync_generation) {
-        ColorSurfaceCacheInfo &surface = *request.cache_info;
-        surface.synced_hash_valid = !request.partial;
-        if (surface.synced_hash_valid)
-            surface.synced_hash = hash_synced_surface(mem, surface);
-    }
+    if (surface && !request.partial)
+        end_write_back(mem, *request.cache_info, request.generation, request.sync_generation, *surface);
 }
 
 void DKSurfaceCache::perform_post_surface_sync(const MemState &mem, const PostSurfaceSyncRequest &request) {
-    const std::lock_guard<std::mutex> lock(post_sync_mutex);
-    ColorSurfaceCacheInfo &surface = *request.cache_info;
-    if (surface.generation != request.generation)
+    const std::optional<SyncedSurface> surface = begin_write_back(*request.cache_info, request.generation, request.format);
+    if (!surface)
         return;
 
     // drop the stale cache lines
     armDCacheFlush(const_cast<uint8_t *>(request.source), request.source_size);
-    convert_synced_surface(mem, &surface, request.rect, request.source);
-    if (surface.sync_generation == request.sync_generation) {
-        surface.synced_hash_valid = !request.partial;
-        if (surface.synced_hash_valid)
-            surface.synced_hash = hash_synced_surface(mem, surface);
-    }
+    convert_synced_surface(mem, *surface, request.rect, request.source);
+    if (!request.partial)
+        end_write_back(mem, *request.cache_info, request.generation, request.sync_generation, *surface);
 }
 
 bool DKSurfaceCache::read_back_now(const uint8_t *bytes, uint32_t size) {
@@ -882,9 +743,10 @@ const uint8_t *DKSurfaceCache::prepare_color_transfer(const SceGxmTransferImage 
         for (uint32_t y = 0; y < surface.original_height; ++y) {
             auto *dst = reinterpret_cast<uint8_t *>(transfer_pixels.data()) + size_t(y) * surface.stride_bytes;
             const auto *src = bytes + size_t(y) * surface.original_width * surface_bpp;
-            memcpy(dst, src, size_t(surface.original_width) * surface_bpp);
             if (surface_bpp == 4 || (surface_bpp == 2 && surface.swizzle[0] != DkImageSwizzle_Red))
-                swizzle_text_T<uint8_t>(dst, surface.original_width, &surface);
+                copy_swizzled_row(dst, src, surface.original_width, surface.texture.format, surface.swizzle);
+            else
+                memcpy(dst, src, size_t(surface.original_width) * surface_bpp);
         }
         transfer_source_image = &surface.texture;
         transfer_source_scene = context.scene_timestamp;

@@ -18,6 +18,8 @@
 #include <renderer/functions.h>
 
 #include <renderer/profile.h>
+#include <renderer/surface_layout.h>
+#include <renderer/surface_tracking.h>
 #include <renderer/texture_cache.h>
 
 #include <gxm/functions.h>
@@ -31,6 +33,7 @@
 #include <algorithm>
 #include <cstring>
 #include <numeric>
+#include <span>
 #if defined(__x86_64__) && !defined(__APPLE__)
 #include <xxh_x86dispatch.h>
 #else
@@ -57,7 +60,7 @@ uint64_t hash_texture_data(const SceGxmTexture &texture, uint32_t texture_size, 
     uint64_t data_hash = 0;
 
     // Queued binds may reference memory the guest has already unmapped.
-    if (data.address() && !is_valid_addr_range(mem, data.address(), data.address() + texture_size)) {
+    if (data.address() && !is_valid_addr_len(mem, data.address(), texture_size)) {
         LOG_WARN_ONCE("Texture data not in valid memory (addr=0x{:08X} size={}), not hashing", data.address(), texture_size);
         return 0;
     }
@@ -402,6 +405,19 @@ uint32_t cube_face_stride(const SceGxmTexture &texture) {
     }
     return align(size, face_align_bytes);
 }
+
+void finish_writes_to_texture(State &state, MemState &mem, const SceGxmTexture &texture) {
+    if (!may_have_unfinished_writes(state))
+        return;
+
+    const Address data = texture.data_addr << 2;
+    finish_writes_to(state, mem, data, data + texture_source_size(texture));
+    const SceGxmTextureBaseFormat format = gxm::get_base_format(gxm::get_format(texture));
+    if (gxm::is_paletted_format(format)) {
+        const Address palette = texture.palette_addr << 6;
+        finish_writes_to(state, mem, palette, palette + (format == SCE_GXM_TEXTURE_BASE_FORMAT_P4 ? 16 : 256) * sizeof(uint32_t));
+    }
+}
 } // namespace texture
 
 using namespace texture;
@@ -582,12 +598,26 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
 
         {
             // bpp may retain the expanded palette size from the previous mip.
-            const uint32_t src_read_size = (pixels_per_stride * memory_height * gxm::bits_per_pixel(base_format)) / 8;
+            uint32_t src_read_size = (pixels_per_stride * memory_height * gxm::bits_per_pixel(base_format)) / 8;
+            // The last row ends past the stride if the texture is wider than it
+            if (texture_type == SCE_GXM_TEXTURE_LINEAR_STRIDED && pixels_per_stride < width)
+                src_read_size += (width - pixels_per_stride) * gxm::bits_per_pixel(base_format) / 8;
             const Address src_address = (gxm_texture.data_addr << 2) + total_source_so_far;
-            if (!is_valid_addr_range(mem, src_address, src_address + src_read_size)) {
+            if (!is_valid_addr_len(mem, src_address, src_read_size)) {
                 LOG_WARN_ONCE("Texture upload source is not in valid memory (addr=0x{:08X} size={}), skipping upload", src_address, src_read_size);
                 break;
             }
+        }
+
+        // The rows of a texture that is wider than its stride overlap, which no host API can read
+        if (texture_type == SCE_GXM_TEXTURE_LINEAR_STRIDED && pixels_per_stride < width && block_width == 1 && !gxm::is_yuv_format(base_format)) {
+            const uint32_t stride = gxm::get_stride_in_bytes(gxm_texture);
+            const uint32_t row_size = width * bytes_per_pixel;
+            texture_pixels_lineared.resize(row_size * height);
+            for (uint32_t row = 0; row < height; row++)
+                memcpy(texture_pixels_lineared.data() + row * row_size, static_cast<const uint8_t *>(pixels) + row * stride, row_size);
+            pixels = texture_pixels_lineared.data();
+            pixels_per_stride = width;
         }
 
         // perform all needed conversions (formats not supported by modern GPUs)
@@ -635,19 +665,8 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
             bytes_per_pixel = 4;
             bpp = 32;
             break;
-        case SCE_GXM_TEXTURE_BASE_FORMAT_SE5M9M9M9:
-            // this format is supported on all GPUs with vulkan
-            if (is_vulkan && support_e5rgb9) {
-                LOG_INFO_ONCE("Your device support SCE_GXM_TEXTURE_BASE_FORMAT_SE5M9M9M9");
-                break;
-            }
-            texture_data_decompressed.resize(pixels_per_stride * memory_height * 6);
-            decompress_packed_float_e5m9m9m9(base_format, texture_data_decompressed.data(), pixels, width, memory_height);
-            pixels = texture_data_decompressed.data();
-            break;
         case SCE_GXM_TEXTURE_BASE_FORMAT_U2F10F10F10:
             // Both backends store this format as RGBA16F, so the texels always have to be converted.
-            // support_a2rgb10 only covers the unorm A2R10G10B10 format.
             texture_data_decompressed.resize(pixels_per_stride * memory_height * 8);
             convert_u2f10f10f10_to_f16f16f16f16(texture_data_decompressed.data(), pixels, pixels_per_stride, memory_height, fmt);
             pixels = texture_data_decompressed.data();
@@ -657,20 +676,9 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
             break;
         case SCE_GXM_TEXTURE_BASE_FORMAT_X8U24:
             texture_data_decompressed.resize(pixels_per_stride * memory_height * 4);
-            if (is_vulkan && support_x8d24) {
-                LOG_INFO_ONCE("Your device support SCE_GXM_TEXTURE_BASE_FORMAT_X8U24");
-                break;
-            } else if (is_vulkan) {
-                // d24_u8 or x8_d24 is not supported on all GPUs (thanks AMD)
-                convert_x8u24_to_f32(texture_data_decompressed.data(), pixels, pixels_per_stride, memory_height, fmt);
-                upload_format = SCE_GXM_TEXTURE_BASE_FORMAT_F32;
-            } else {
-                // X8 = [24-31], D24 = [0-23], technically this is GL_UNSIGNED_INT_24_8_REV which does not exist
-                // TODO: Requires shader to convert the normalized value read by GL to unsigned int. Just multiply by 2^24-1 when reading and you're done.
-                // TODO: this is wrong, the depth is in the upper or lower 24 bits according to the swizzle
-                convert_x8u24_to_u24x8(texture_data_decompressed.data(), pixels, pixels_per_stride, memory_height);
-            }
+            convert_x8u24_to_f32(texture_data_decompressed.data(), pixels, pixels_per_stride, memory_height, fmt);
             pixels = texture_data_decompressed.data();
+            upload_format = SCE_GXM_TEXTURE_BASE_FORMAT_F32;
             break;
         case SCE_GXM_TEXTURE_BASE_FORMAT_F32M:
             // Convert F32M to F32
@@ -717,12 +725,12 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
             if (is_swizzled && (gxm::is_bcn_format(base_format) || gxm::is_etc_format(base_format)))
                 // just unswizzle the blocks
                 resolve_z_order_compressed_texture(base_format, texture_pixels_lineared.data(), pixels, pixels_per_stride, memory_height);
-            else if (is_swizzled)
-                swizzled_texture_to_linear_texture(texture_pixels_lineared.data(), static_cast<const uint8_t *>(pixels), pixels_per_stride, memory_height,
-                    static_cast<std::uint8_t>(bpp));
-            else
-                tiled_texture_to_linear_texture(texture_pixels_lineared.data(), static_cast<const uint8_t *>(pixels), pixels_per_stride, memory_height,
-                    static_cast<std::uint8_t>(bpp));
+            else if (bpp % 8 == 0) {
+                const layout::Image image{ is_swizzled ? layout::Type::Swizzled : layout::Type::Tiled, pixels_per_stride, memory_height,
+                    pixels_per_stride, bpp / 8 };
+                layout::to_linear(image, static_cast<const uint8_t *>(pixels), texture_pixels_lineared.data(), pixels_per_stride * (bpp / 8),
+                    { 0, 0, pixels_per_stride, memory_height });
+            }
 
             pixels = texture_pixels_lineared.data();
         }
@@ -739,19 +747,24 @@ void TextureCache::upload_texture(const SceGxmTexture &gxm_texture, MemState &me
         }
 
         const void *upload_pixels = pixels;
-        if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U1U5U5U5 && is_u5u5u5u1(fmt) == is_vulkan) {
-            // Vulkan uploads A1R5G5B5 (1-bit field in bit 15, always supported), OpenGL uses
-            // GL_UNSIGNED_SHORT_5_5_5_1 (1-bit field in bit 0, also available in GLES).
+        SceGxmTextureBaseFormat gpu_format = upload_format;
+        if (is_expanded_to_u8u8u8u8(base_format)) {
             // Only the upload is converted, exports keep the guest layout.
-            texture_data_decompressed.resize(pixels_per_stride * memory_height * 2);
-            if (is_vulkan)
-                convert_u5u5u5u1_to_u1u5u5u5(texture_data_decompressed.data(), pixels, pixels_per_stride, memory_height);
-            else
-                convert_u1u5u5u5_to_u5u5u5u1(texture_data_decompressed.data(), pixels, pixels_per_stride, memory_height);
+            texture_data_decompressed.resize(static_cast<size_t>(pixels_per_stride) * memory_height * 4);
+            convert_to_u8u8u8u8(texture_data_decompressed.data(), pixels, pixels_per_stride, memory_height, fmt);
+            upload_pixels = texture_data_decompressed.data();
+            gpu_format = SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8;
+        } else if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_U2U10U10U10 && has_low_alpha(fmt)) {
+            texture_data_decompressed.resize(pixels_per_stride * memory_height * 4);
+            convert_u10u10u10u2_to_u2u10u10u10(texture_data_decompressed.data(), pixels, pixels_per_stride, memory_height);
+            upload_pixels = texture_data_decompressed.data();
+        } else if (base_format == SCE_GXM_TEXTURE_BASE_FORMAT_F11F11F10 && (fmt & SCE_GXM_TEXTURE_SWIZZLE_MASK) == SCE_GXM_TEXTURE_SWIZZLE3_RGB) {
+            texture_data_decompressed.resize(pixels_per_stride * memory_height * 4);
+            convert_f11f11f10_to_f10f11f11(texture_data_decompressed.data(), pixels, pixels_per_stride, memory_height);
             upload_pixels = texture_data_decompressed.data();
         }
 
-        upload_texture_impl(upload_format, width, height, mip_index, upload_pixels, upload_type, pixels_per_stride);
+        upload_texture_impl(gpu_format, width, height, mip_index, upload_pixels, upload_type, pixels_per_stride);
         if (export_textures) {
             if (is_etc && support_etc) {
                 // DDS has no ETC format, export the decoded texture
@@ -950,7 +963,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         // Texture not found in cache.
         // Hash all mip levels, falling back to the first when the full range is unmapped.
         uint32_t texture_size = gxm::texture_size(gxm_texture);
-        if (texture_size > 0 && !is_valid_addr_range(mem, gxm_texture.data_addr << 2, (gxm_texture.data_addr << 2) + texture_size))
+        if (texture_size > 0 && !is_valid_addr_len(mem, gxm_texture.data_addr << 2, texture_size))
             texture_size = gxm::texture_size_first_mip(gxm_texture);
 
         // the xor 1 is to make sure it won't be the same as hash_texture_nostride
@@ -985,7 +998,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         // A rotating palette can replace the entry without a write to the
         // shared index pages. Do not accumulate callbacks for its old keys.
         if (info->protect_id) {
-            remove_protect(mem, align(static_cast<Address>(info->texture.data_addr << 2), mem.host_page_size), info->protect_id);
+            remove_protect_by_id(mem, align(static_cast<Address>(info->texture.data_addr << 2), mem.host_page_size), info->protect_id);
             info->protect_id = 0;
         }
 #endif
@@ -1053,7 +1066,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
     if (paletted && info->palette_hash != palette_hash) {
         upload = true;
         // the image can also be bound with another sampler, for the colors that it had
-        cache_changes++;
+        info->version++;
     }
     info->palette_hash = palette_hash;
     current_info = info;
@@ -1077,7 +1090,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
         uint64_t *watch = nullptr;
 #ifdef VITA3K_IDENTITY_MEMORY
         if (info->protect_id)
-            remove_protect(mem, range_protect_begin, info->protect_id);
+            remove_protect_by_id(mem, range_protect_begin, info->protect_id);
         watch = &info->protect_id;
 #endif
         add_protect(mem, range_protect_begin, range_protect_end - range_protect_begin, MemPerm::ReadOnly, [info, texture_repr](Address, bool) {
@@ -1086,7 +1099,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
             }
 
             return true;
-        }, watch);
+        }, {}, watch);
     };
 
     importing_texture = false;
@@ -1108,7 +1121,7 @@ void TextureCache::cache_and_bind_texture(const SceGxmTexture &gxm_texture, MemS
     select(index, gxm_texture);
 
     if (configure) {
-        cache_changes++;
+        info->version++;
         bool need_configure = true;
 
         if (importing_texture)
@@ -1188,7 +1201,7 @@ int TextureCache::cache_and_bind_sampler(const SceGxmTexture &gxm_texture, bool 
     }
 
     // we didn't find a matching sampler, create a new one
-    cache_changes++;
+    sampler_changes++;
     SamplerCacheInfo *info = sampler_queue.get_lru();
     if (info->value != 0) {
         // the compact representation can never be 0, so we can erase the previous value

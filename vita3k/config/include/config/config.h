@@ -188,6 +188,7 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
     code(bool, "switch-handheld-gpu-boost", true, switch_handheld_gpu_boost)                            \
     code(bool, "switch-fast-imports", true, switch_fast_imports)                                        \
     code(bool, "switch-low-latency", false, switch_low_latency)                                         \
+    code(bool, "switch-hardware-video", false, switch_hardware_video)                                   \
     code(bool, "switch-buffer-protection", true, switch_buffer_protection)                              \
     code(bool, "switch-texture-protection", true, switch_texture_protection)                            \
     code(bool, "switch-batched-clean", true, switch_batched_clean)                                      \
@@ -215,6 +216,7 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
     code(bool, "export-as-png", true, export_as_png)                                                    \
     code(std::string, "memory-mapping", "double-buffer", memory_mapping)                                \
     code(bool, "boot-apps-full-screen", false, boot_apps_full_screen)                                   \
+    code(bool, "pause-on-focus-loss", false, pause_on_focus_loss)                                       \
     code(bool, "enable-cheats", true, enable_cheats)                                                    \
     code(bool, "show-live-area-screen", false, show_live_area_screen)                                   \
     code(std::string, "audio-backend", "SDL", audio_backend)                                            \
@@ -234,6 +236,7 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
     code(bool, "cpu-opt", true, cpu_opt)                                                                \
     code(bool, "switch-lsfg-enabled", false, switch_lsfg_enabled)                                       \
     code(std::string, "switch-lsfg-mode", "adaptive", switch_lsfg_mode)                                 \
+    code(std::string, "switch-lsfg-model", "3", switch_lsfg_model)                                      \
     code(int, "switch-lsfg-multiplier", 2, switch_lsfg_multiplier)                                      \
     code(int, "switch-lsfg-target-fps", 0, switch_lsfg_target_fps)                                      \
     code(float, "switch-lsfg-flow-scale", VITA3K_DEFAULT_LSFG_FLOW_SCALE, switch_lsfg_flow_scale)       \
@@ -253,6 +256,8 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
     code(int, "screenshot-format", static_cast<int>(JPEG), screenshot_format)                           \
     code(bool, "disable-motion", false, disable_motion)                                                 \
     code(std::string, "switch-gyro-source", "right", switch_gyro_source)                                 \
+    code(bool, "invert-motion", false, invert_motion)                                                   \
+    code(bool, "stick-touch-pointer", false, stick_touch_pointer)                                       \
     code(float, "controller-analog-multiplier", 1.0f, controller_analog_multiplier)                     \
     code(int, "switch-stick-deadzone", 15, switch_stick_deadzone)                                      \
     code(bool, "switch-swap-shoulders", false, switch_swap_shoulders)                                 \
@@ -298,7 +303,7 @@ using PhysicalKeyCode = input::PhysicalKeyCode;
     code(int, "file-loading-delay", 0, file_loading_delay)                                              \
     code(bool, "shader-cache", true, shader_cache)                                                      \
     code(bool, "shader-prepare", true, shader_prepare)                                                  \
-    code(bool, "spirv-shader", VITA3K_DEFAULT_SPIRV_SHADER, spirv_shader)                                \
+    code(bool, "spirv-shader", VITA3K_DEFAULT_SPIRV_SHADER, spirv_shader)                               \
     code(int, "vblank-rate", 60, vblank_rate)                                                           \
     code(uint64_t, "current-ime-lang", 4, current_ime_lang)                                             \
     code(int, "psn-signed-in", true, psn_signed_in)                                                    \

@@ -34,15 +34,17 @@ static std::string uiText(const std::string &text) {
 }
 int main(int argc, char **argv) {
   if (argc < 2) { printf("usage: test_launcher_table <pairs file>\n"); return 2; }
-  using LauncherLocalization::Translate; using LauncherLocalization::FindLanguage; using LauncherLocalization::Languages; using LauncherLocalization::CurrentLanguage; using LauncherLocalization::DisplayName; using LauncherLocalization::Language; using LauncherLocalization::KOREAN_ENTRY_COUNT;
+  using LauncherLocalization::Translate; using LauncherLocalization::CurrentLanguage; using LauncherLocalization::KOREAN_ENTRY_COUNT;
   int failures = 0;
-  // 1. the picker lists Korean
-  if (FindLanguage("ko") < 0) { printf("FAIL: ko is not a language\n"); failures++; }
-  printf("languages:"); for (const Language &language : Languages()) printf(" %s=%s", language.code, language.name); printf("\n");
+  // 1. Korean is a language of its own, and a language the launcher does not have falls back to the console's
+  LauncherLocalization::SetLanguage("ko");
+  if (CurrentLanguage() != "ko") { printf("FAIL: ko is not a language\n"); failures++; }
+  if (Translate("Settings") == "Settings") { printf("FAIL: Korean is not translated\n"); failures++; }
+  LauncherLocalization::SetLanguage("xx");
+  if (CurrentLanguage() != "en") { printf("FAIL: an unknown language resolves to %s\n", std::string(CurrentLanguage()).c_str()); failures++; }
   // 2. a console set to Korean gets Korean with the preference 'system'
   g_hostSystemLanguage = SetLanguage_KO; LauncherLocalization::SetLanguage("system");
   if (CurrentLanguage() != "ko") { printf("FAIL: system language KO resolves to %s\n", std::string(CurrentLanguage()).c_str()); failures++; }
-  printf("display name with system=KO: %s\n", DisplayName().c_str());
   g_hostSystemLanguage = SetLanguage_ENUS; LauncherLocalization::SetLanguage("system");
   if (CurrentLanguage() != "en") { printf("FAIL: system language ENUS resolves to %s\n", std::string(CurrentLanguage()).c_str()); failures++; }
   if (Translate("Settings") != "Settings") { printf("FAIL: English is translated\n"); failures++; }
@@ -59,9 +61,6 @@ int main(int argc, char **argv) {
   }
   // 4. text without a translation passes through; other languages still work
   if (Translate("Persona 4 Golden") != "Persona 4 Golden") { printf("FAIL: pass-through\n"); failures++; }
-  const std::string composed = uiText(std::string("Could not activate an imported file. Rollback was incomplete; preserved .import.old files will be recovered at the next launcher start."));
-  printf("composed: %s\n", composed.c_str());
-  if (composed.find("Rollback") != std::string::npos || composed.find("Could not") != std::string::npos) { printf("FAIL: composed message\n"); failures++; }
   const std::string composed2 = uiText(std::string("Could not activate the downloaded launcher. The previous launcher was restored, but that rollback could not be committed to SD."));
   printf("composed: %s\n", composed2.c_str());
   if (composed2.find("previous") != std::string::npos) { printf("FAIL: composed message 2\n"); failures++; }

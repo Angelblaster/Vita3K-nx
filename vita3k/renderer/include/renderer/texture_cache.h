@@ -63,6 +63,8 @@ struct TextureCacheInfo {
     uint64_t hashed_generation = 0;
     SceGxmTexture texture;
     int index = 0;
+    // goes up when its image is replaced, or gets other colors
+    uint32_t version = 0;
     uint32_t texture_size = 0;
     bool use_hash = false;
     // no need for it to be atomic
@@ -147,8 +149,21 @@ public:
     void invalidate_hashes() {
         hash_generation++;
     }
-    // goes up when a texture or a sampler is created, which can replace another one
-    uint64_t cache_changes = 0;
+    // goes up when a sampler is created, which can replace another one
+    uint64_t sampler_changes = 0;
+    // The image and the sampler that a texture got, until one of them is replaced
+    struct Binding {
+        const TextureCacheInfo *info = nullptr;
+        uint32_t version = 0;
+        uint64_t sampler_changes = 0;
+    };
+    // of the last cache_and_bind_texture
+    Binding get_binding() const {
+        return { current_info, current_info->version, sampler_changes };
+    }
+    bool is_current(const Binding &binding) const {
+        return binding.info && binding.version == binding.info->version && binding.sampler_changes == sampler_changes;
+    }
     YUVConversionCache yuv_conversion_cache;
     // use a separate sampler cache
     bool use_sampler_cache = false;
@@ -188,10 +203,6 @@ public:
     bool support_pvrt = false;
     // ETC1/ETC2 support
     bool support_etc = false;
-    // other color format
-    bool support_x8d24 = false;
-    bool support_e5rgb9 = false;
-    bool support_a2rgb10 = false;
 
     bool init(const bool hashless_texture_cache, const fs::path &texture_folder, const std::string_view game_id, const size_t sampler_cache_size = 0);
     void set_replacement_state(bool import_textures, bool export_textures, bool export_as_png);
@@ -229,6 +240,8 @@ public:
     virtual void import_configure_impl(SceGxmTextureBaseFormat base_format, uint32_t width, uint32_t height, bool is_srgb, uint16_t nb_components, uint16_t mipcount, bool swap_rb) = 0;
     void import_upload_texture();
     void import_done();
+    // whether the image bound last is a replacement in another format than the texture
+    bool is_other_format_bound() const;
 
     virtual ~TextureCache();
 };

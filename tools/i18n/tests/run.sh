@@ -53,9 +53,8 @@ ln -s "$korean" "$work/fonts/kr0.pvf"
 "$work/test_overlay_font" "$work/fonts" ${pictures:+"$pictures"}
 
 echo "== core: text of the installer screen"
-"$cxx" -std=gnu++23 -O1 -w -I"$root/external/stb" -I"$root/vita3k/switch" \
-  "$tests/test_installer_text.cpp" "$root/vita3k/switch/switch_installer_text.cpp" -o "$work/test_installer_text"
-"$work/test_installer_text" "$latin" "$korean" ${pictures:+"$pictures"}
+"$cxx" -std=gnu++23 -O1 -Wall -Wextra "$tests/test_installer_text.cpp" -o "$work/test_installer_text"
+"$work/test_installer_text"
 
 echo "== built files hold the Korean text (the check of the release, tried on the test programs)"
 python3 "$root/tools/i18n/verify_nro.py" "$work/test_launcher_table" "$work/test_overlay_font" "$work/test_installer_text"
